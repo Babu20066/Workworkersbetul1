@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Bell,
   Bookmark,
   Briefcase,
@@ -46,10 +47,10 @@ interface NotificationsDrawerProps {
   onMarkAllRead: () => Promise<void>;
   onTogglePin?: (id: string) => Promise<void>;
   onToggleSave?: (id: string) => Promise<void>;
-  onNavigate: (target: string, jobId?: string) => void;
+  onNavigate: (target: string, jobId?: string, notif?: AppNotification) => void;
 }
 
-function getNotificationMeta(type: NotificationType) {
+function getNotificationMeta(type: NotificationType | string) {
   switch (type) {
     case 'job_accepted':
       return {
@@ -70,6 +71,7 @@ function getNotificationMeta(type: NotificationType) {
         tone: 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40',
       };
     case 'job_message':
+    case 'message':
       return {
         category: 'messages' as const,
         Icon: MessageSquare,
@@ -178,22 +180,33 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
         <div className="w-10 h-1.5 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mt-2.5 sm:hidden shrink-0" />
 
         {/* Header */}
-        <div className="flex items-center justify-between gap-2 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <Bell className="w-4 h-4 brand-text shrink-0" />
-              <h2 className="font-display text-base font-bold text-slate-900 dark:text-slate-100 truncate">
-                Notification Center
-              </h2>
-              {unreadCount > 0 && (
-                <span className="font-mono text-xs font-bold brand-text tabular-nums">
-                  ({unreadCount})
-                </span>
-              )}
+        <div className="flex items-center justify-between gap-2 px-4 py-3.5 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Go back"
+              title="Go back"
+              className="min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Bell className="w-4 h-4 brand-text shrink-0" />
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-slate-100 truncate">
+                  Notification Center
+                </h2>
+                {unreadCount > 0 && (
+                  <span className="font-mono text-xs font-bold brand-text tabular-nums">
+                    ({unreadCount})
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                Max 10 recent kept · Pin or Save to protect forever
+              </p>
             </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-              Max 10 recent kept · Pin or Save to protect forever
-            </p>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
@@ -338,7 +351,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
                       type="button"
                       onClick={() => {
                         if (!n.read) void onMarkRead(n.id);
-                        onNavigate(n.targetView || 'work', n.jobId);
+                        onNavigate(n.targetView || (n.type === 'job_message' || (n.type as string) === 'message' ? 'chat' : n.jobId ? 'job' : 'work'), n.jobId, n);
                         onClose();
                       }}
                       className="w-full text-left space-y-0.5 group"
@@ -354,13 +367,26 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
                       <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                         {n.message}
                       </p>
+                      <span className="inline-flex items-center gap-1 pt-0.5 text-[11px] font-semibold text-indigo-600 dark:text-sky-400">
+                        {n.type === 'job_message' || (n.type as string) === 'message' || n.targetView === 'chat' || n.targetView === 'messages'
+                          ? 'Open Chat →'
+                          : n.jobId && n.jobId !== 'direct'
+                          ? 'View Job Details →'
+                          : n.targetView === 'wallet'
+                          ? 'Open Wallet →'
+                          : n.targetView === 'verification'
+                          ? 'Open Verification →'
+                          : n.targetView === 'subscriptions'
+                          ? 'View Membership →'
+                          : 'Open Details →'}
+                      </span>
                     </button>
 
                     <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         {!n.read && (
                           <span className="text-[11px] font-semibold brand-text">
-                            Unread · Tap above
+                            Unread
                           </span>
                         )}
                         {isPinned && (

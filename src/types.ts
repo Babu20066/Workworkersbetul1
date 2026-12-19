@@ -76,6 +76,14 @@ export interface JobDirectMessage {
   recipientName: string;
   text: string;
   read: boolean;
+  deliveredAt?: string;
+  readAt?: string;
+  editedAt?: string;
+  editCount?: number;
+  replyToId?: string;
+  replyToText?: string;
+  replyToSenderUid?: string;
+  replyToSenderName?: string;
   createdAt: string;
 }
 
@@ -91,6 +99,8 @@ export interface PushDiagnosticsState {
   isStandalonePwa: boolean;
   activeDevicesCount: number;
   lastPushDeliveredAt?: string | null;
+  firebasePushReady?: boolean;
+  pushMode?: 'hybrid' | 'firebase' | 'vapid' | 'off';
 }
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -174,6 +184,7 @@ export type AppView =
   | 'referrals'
   | 'network'
   | 'admin'
+  | 'profile'
   | 'settings'
   | 'resume'
   | 'apply_job';
@@ -692,6 +703,7 @@ export interface PublicProfile {
   uid: string;
   displayName: string;
   publicDisplayName?: string;
+  email?: string;
   businessName?: string;
   role: UserRole;
   networkIdentity?: NetworkIdentity;
@@ -840,6 +852,7 @@ export interface Application {
   note: string;
   eta: string;
   status: ApplicationStatus;
+  otpVerified?: boolean;
   extra?: Record<string, unknown>;
   createdAt?: string;
   updatedAt?: string;
@@ -859,6 +872,23 @@ export interface Transaction {
   label: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface WalletPaymentRecord {
+  id: string;
+  payerUid: string;
+  payerName?: string;
+  recipientUid: string;
+  recipientName?: string;
+  purpose: 'subscription' | 'job_escrow' | 'direct_payment' | 'wallet_topup';
+  amount: number;
+  status: 'pending' | 'completed' | 'refunded' | 'failed';
+  reference?: string;
+  planId?: string;
+  planName?: string;
+  jobId?: string;
+  note?: string;
+  createdAt?: string;
 }
 
 export interface Review {
@@ -881,6 +911,7 @@ export interface AppNotification {
   id: string;
   recipientUid: string;
   senderUid: string;
+  senderName?: string;
   type: NotificationType;
   title: string;
   message: string;
@@ -889,6 +920,7 @@ export interface AppNotification {
   saved?: boolean;
   targetView?: string;
   jobId?: string;
+  jobTitle?: string;
   createdAt?: string;
 }
 

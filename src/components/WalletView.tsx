@@ -50,6 +50,8 @@ import { formatINR, formatJobWage } from '../utils/geo';
 import { UpiPaymentModal } from './UpiPaymentModal';
 import { OverlayPortal, OVERLAY_Z } from './OverlayPortal';
 import { SprinkleOverlay, ThemeStageBanner } from './ThemeStageBanner';
+import { WalletTrendChart } from './WalletTrendChart';
+import { buildMember7DayTrend, buildTreasury7DayTrend } from '../utils/walletTrend';
 
 interface WalletViewProps {
   uid: string | null;
@@ -550,6 +552,19 @@ export const WalletView: React.FC<WalletViewProps> = ({
     allUsers,
     instantReferralTransfers,
   ]);
+
+  const memberTrend = useMemo(
+    () => buildMember7DayTrend({ uid, transactions }),
+    [uid, transactions]
+  );
+
+  const treasuryTrend = useMemo(
+    () =>
+      buildTreasury7DayTrend({
+        entries: adminTreasury?.entries || [],
+      }),
+    [adminTreasury]
+  );
 
   const filteredTreasuryEntries = useMemo(() => {
     if (!adminTreasury) return [];
@@ -1341,6 +1356,15 @@ export const WalletView: React.FC<WalletViewProps> = ({
           }
         />
 
+        {/* 7-Day Earnings / Spending Trend Chart directly above Treasury Balance Summary */}
+        <WalletTrendChart
+          trend={treasuryTrend}
+          title="7-Day Treasury Cash Flow"
+          subtitle="Daily platform inflow vs payouts over the past 7 days"
+          earningsLabel="Inflow"
+          spendingLabel="Payouts"
+        />
+
         {/* 2x2 Mobile / 4-Col Desktop Financial KPI Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4">
@@ -1699,6 +1723,15 @@ export const WalletView: React.FC<WalletViewProps> = ({
   // ==================== MEMBER ESCROW WALLET & WITHDRAWAL REQUESTS ====================
   return (
     <div className="space-y-5">
+      {/* 7-Day Earnings / Spending Trend Chart directly above Wallet Balance Summary */}
+      <WalletTrendChart
+        trend={memberTrend}
+        title="7-Day Earnings & Spending"
+        subtitle="Your daily wallet credits and outflows over the past 7 days"
+        earningsLabel="Earnings"
+        spendingLabel="Spending"
+      />
+
       {/* Executive Balance Hero Card (Mobile-First Ergonomic Action Hub) */}
       <div className="shine-card-3d relative overflow-hidden rounded-2xl border border-slate-700/80 bg-[#081026] bg-gradient-to-br from-slate-950 via-[#0f1c3f] to-indigo-950 text-white p-5 sm:p-6 shadow-[0_20px_42px_-16px_rgba(15,23,42,0.55)]">
         <div

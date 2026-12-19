@@ -178,7 +178,19 @@ function extractLocalityTokensFromJob(job: Job): string[] {
   return tokens;
 }
 
-export function buildLocalAreaDirectory(jobs: Job[]): AreaSuggestionOption[] {
+export function radiusKmToZoom(radiusKm?: number): number {
+  const r = Number(radiusKm || 0);
+  if (r <= 0) return 12;
+  if (r <= 3) return 14;
+  if (r <= 5) return 13;
+  if (r <= 10) return 12;
+  if (r <= 25) return 11;
+  if (r <= 50) return 10;
+  return 9;
+}
+
+export function buildLocalAreaDirectory(jobs: Job[], radiusKm = 5): AreaSuggestionOption[] {
+  const countRadius = radiusKm > 0 ? radiusKm : 5;
   const mappedJobs = jobs.filter(
     (j) =>
       (j.status === 'open' || j.status === 'assigned') &&
@@ -225,7 +237,7 @@ export function buildLocalAreaDirectory(jobs: Job[]): AreaSuggestionOption[] {
       const textMatch = preset.keywords.some((kw) =>
         `${j.address} ${j.landmark || ''} ${j.city}`.toLowerCase().includes(kw)
       );
-      return dist <= 5 || textMatch;
+      return dist <= countRadius || textMatch;
     });
 
     // If a live job cluster matches this preset name, prefer the centroid of those live jobs so map centers tightly
@@ -450,13 +462,8 @@ export function filterAndSortJobsForArea(params: {
     }
     if (savedOnly && !savedJobIds.has(job.id)) return false;
 
-    if (maxRadiusKm > 0 && distanceKm !== null) {
-      // Keep jobs inside radius OR explicitly matching the searched locality name within a reasonable buffer
-      const withinRadius = distanceKm <= maxRadiusKm;
-      const withinTextMatchBuffer = matchesSearchedAreaText && distanceKm <= Math.max(maxRadiusKm * 2, 15);
-      if (!withinRadius && !withinTextMatchBuffer) {
-        return false;
-      }
+    if (maxRadiusKm > 0 && distanceKm !== null && distanceKm > maxRadiusKm) {
+      return false;
     }
 
     if (searchQuery.trim()) {

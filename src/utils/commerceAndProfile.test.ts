@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { PlatformCommerceConfig, PublicProfile } from '../types';
 import {
+  checkEmployerJobPostAadhaar,
   checkJobApplicationEligibility,
   DEFAULT_COMMERCE_CONFIG,
+  evaluateQualificationGate,
   mergeSubscriptionControlConfig,
   parseCommerceConfigFromPublicConfig,
 } from './commerceAndProfile';
@@ -160,3 +162,131 @@ test('checkJobApplicationEligibility enforces KYC and Subscription when masterEn
   assert.equal(resKyc.membershipRequired, true);
   assert.match(resKyc.reason, /KYC Approval/i);
 });
+
+test('evaluateQualificationGate blocks missing or rejected-only qualifications and unlocks on pending/approved match', () => {
+  const job = { requiredQualifications: ['iti', '10th'], qualificationNote: 'Electrician trade preferred' };
+
+  const missing = evaluateQualificationGate(job, []);
+  assert.equal(missing.hasRequirement, true);
+  assert.equal(missing.canApply, false);
+  assert.equal(missing.suggestedLevel, 'iti');
+  assert.equal(missing.missingKeys.length, 2);
+
+  const rejectedOnly = evaluateQualificationGate(job, [
+    {
+      id: 'q1',
+      level: 'iti',
+      title: 'ITI Electrician',
+      institute: 'Govt ITI Betul',
+      rollNumber: 'ITI-01',
+      passingYear: '2022',
+      addedAt: '2026-12-01T00:00:00Z',
+      status: 'rejected',
+      rejectionReason: 'Blurry marksheet',
+    },
+  ]);
+  assert.equal(rejectedOnly.canApply, false);
+  assert.equal(rejectedOnly.rejectedRecords.length, 1);
+  assert.match(rejectedOnly.reason, /rejected/i);
+
+  const pendingMatch = evaluateQualificationGate(job, [
+    {
+      id: 'q2',
+      level: '10th',
+      title: '10th Pass',
+      institute: 'MP Board',
+      rollNumber: 'MP-1234',
+      passingYear: '2020',
+      addedAt: '2026-12-01T00:00:00Z',
+      status: 'pending',
+    },
+  ]);
+  assert.equal(pendingMatch.canApply, true);
+  assert.equal(pendingMatch.isPendingMatch, true);
+  assert.equal(pendingMatch.isApprovedMatch, false);
+
+  const approvedMatch = evaluateQualificationGate(job, [
+    {
+      id: 'q3',
+      level: 'iti',
+      title: 'ITI Electrician',
+      institute: 'Govt ITI Betul',
+      rollNumber: 'ITI-09',
+      passingYear: '2023',
+      addedAt: '2026-12-01T00:00:00Z',
+      status: 'approved',
+    },
+  ]);
+  assert.equal(approvedMatch.canApply, true);
+  assert.equal(approvedMatch.isApprovedMatch, true);
+
+  const noReq = evaluateQualificationGate({ requiredQualifications: [] }, []);
+  assert.equal(noReq.hasRequirement, false);
+  assert.equal(noReq.canApply, true);
+});
+
+test('checkEmployerJobPostAadhaar strictly requires Admin-approved Aadhaar doc before posting jobs', () => {
+  const verifiedPub = makeProfile({
+    networkIdentity: 'shop_owner',
+    verificationStatus: 'verified',
+  });
+
+  // Missing privateUser record -> blocked (cannot prove Aadhaar)
+  assert.equal(checkEmployerJobPostAadhaar(verifiedPub, null).allowed, false);
+
+  // Pending Aadhaar -> blocked
+  assert.equal(
+    checkEmployerJobPostAadhaar(
+      makeProfile({ networkIdentity: 'shop_owner', verificationStatus: 'pending' }),
+      {
+        uid: 'u1',
+        email: 'emp@example.com',
+        role: 'user',
+        phone: '+91 98765 43210',
+        fullAddress: 'Betul',
+        idType: 'aadhaar',
+        aadhaarMasked: 'XXXX-XXXX-4321',
+        verificationStatus: 'pending',
+        accountStatus: 'active',
+        language: 'en',
+        pushEnabled: false,
+      }
+    ).allowed,
+    false
+  );
+
+  // Verified with PAN only (no Aadhaar) -> blocked
+  assert.equal(
+    checkEmployerJobPostAadhaar(verifiedPub, {
+      uid: 'u1',
+      email: 'emp@example.com',
+      role: 'user',
+      phone: '+91 98765 43210',
+      fullAddress: 'Betul',
+      idType: 'pan',
+      idLastFour: '9999',
+      verificationStatus: 'verified',
+      accountStatus: 'active',
+      language: 'en',
+      pushEnabled: false,
+    }).allowed,
+    false
+  );
+
+  // Verified with Aadhaar uploaded/approved by Admin -> allowed
+  const okRes = checkEmployerJobPostAadhaar(verifiedPub, {
+    uid: 'u1',
+    email: 'emp@example.com',
+    role: 'user',
+    phone: '+91 98765 43210',
+    fullAddress: 'Betul',
+    idType: 'aadhaar',
+    aadhaarMasked: 'XXXX-XXXX-4321',
+    verificationStatus: 'verified',
+    accountStatus: 'active',
+    language: 'en',
+    pushEnabled: false,
+  });
+  assert.equal(okRes.allowed, true);
+});
+

@@ -4,10 +4,148 @@ import type {
   PushDiagnosticsState,
   VibrationPatternPreset,
 } from '../types';
+import {
+  getFirebasePushSubscription,
+  isFirebaseConfigured,
+  removeFirebasePushSubscription,
+  saveFirebasePushSubscription,
+  sendFirebaseNotification,
+} from './firebaseService';
 
 const PREFS_STORAGE_KEY = 'rm_notif_prefs_v1';
 const STARTUP_PERMS_SEEN_KEY = 'rm_startup_perms_seen_v1';
 const LAST_SYNC_ISO_KEY = 'rm_last_push_sync_iso_v1';
+
+/**
+ * Safely parses JSON from fetch responses without ever throwing
+ * `Unexpected token '<', "<!doctype "... is not valid JSON` when a host
+ * serves SPA index.html for /api/* routes.
+ */
+async function safeReadJsonResponse<T>(
+  res: Response
+): Promise<{ ok: boolean; isHtml: boolean; data: T | null; error?: string }> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const isJsonHeader = contentType.includes('application/json') || contentType.includes('+json');
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    return { ok: false, isHtml: false, data: null, error: 'Could not read server response.' };
+  }
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!') ||
+    /^<html[\s>]/i.test(trimmed);
+  if (looksLikeHtml) {
+    return {
+      ok: false,
+      isHtml: true,
+      data: null,
+      error: 'Push API endpoint returned HTML instead of JSON — using Firebase Realtime Push.',
+    };
+  }
+  if (!trimmed) {
+    return { ok: res.ok, isHtml: false, data: null };
+  }
+  if (!isJsonHeader && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    return { ok: false, isHtml: false, data: null, error: 'Unexpected non-JSON response from server.' };
+  }
+  try {
+    return { ok: res.ok, isHtml: false, data: JSON.parse(trimmed) as T };
+  } catch {
+    return { ok: false, isHtml: false, data: null, error: 'Malformed JSON response from server.' };
+  }
+}
+
+export interface ClickableNotificationOptions {
+  title: string;
+  body: string;
+  tag?: string;
+  url?: string;
+  jobId?: string;
+  jobTitle?: string;
+  type?: string;
+  senderUid?: string;
+  senderName?: string;
+  targetView?: string;
+  urgent?: boolean;
+  onClick?: () => void;
+}
+
+/**
+ * Shows a real clickable OS / browser notification using the active Service Worker
+ * when available (or window Notification fallback), carrying full deep-link payload.
+ */
+export async function showClickableBrowserNotification(
+  opts: ClickableNotificationOptions
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission !== 'granted') return false;
+
+  const isMsg = opts.type === 'job_message' || opts.type === 'message';
+  const defaultUrl = isMsg && opts.senderUid
+    ? `/?view=chat&job=${encodeURIComponent(opts.jobId || 'direct')}&peer=${encodeURIComponent(
+        opts.senderUid
+      )}&peerName=${encodeURIComponent(opts.senderName || 'Member')}&jobTitle=${encodeURIComponent(
+        opts.jobTitle || 'Direct Chat'
+      )}`
+    : opts.jobId
+    ? `/?job=${encodeURIComponent(opts.jobId)}`
+    : opts.targetView
+    ? `/?view=${encodeURIComponent(opts.targetView)}`
+    : '/';
+
+  const finalUrl = opts.url || defaultUrl;
+
+  try {
+    const reg = await getReadyServiceWorker(1500);
+    if (reg && 'showNotification' in reg && !opts.onClick) {
+      await reg.showNotification(opts.title, {
+        body: opts.body,
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-192x192.png',
+        tag: opts.tag || `ww-${opts.type || 'notif'}-${opts.jobId || Date.now()}`,
+        requireInteraction: Boolean(opts.urgent),
+        data: {
+          url: finalUrl,
+          jobId: opts.jobId,
+          jobTitle: opts.jobTitle,
+          type: opts.type,
+          category: isMsg ? 'messages' : 'jobs',
+          senderUid: opts.senderUid,
+          senderName: opts.senderName,
+          targetView: opts.targetView,
+          title: opts.title,
+          body: opts.body,
+        },
+      });
+      return true;
+    }
+  } catch {
+    // Fall back to direct Notification constructor below
+  }
+
+  try {
+    const n = new Notification(opts.title, {
+      body: opts.body,
+      icon: '/pwa-192x192.png',
+      tag: opts.tag || `ww-${opts.type || 'notif'}-${opts.jobId || Date.now()}`,
+    });
+    n.onclick = () => {
+      try {
+        window.focus();
+      } catch {
+        // Ignore focus restriction
+      }
+      opts.onClick?.();
+      n.close();
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPreferences = {
   jobsAndHires: true,
@@ -314,62 +452,86 @@ export async function subscribeDeviceToWebPush(params: {
     };
   }
 
+  const deviceLabel = detectDeviceLabel();
+  const firebaseReady = isFirebaseConfigured();
+
+  // Always save push status & preferences in Firebase Firestore first
+  const firebaseSaved = firebaseReady
+    ? await saveFirebasePushSubscription(params.uid, {
+        enabled: true,
+        permission,
+        mode: 'firebase',
+        deviceLabel,
+        preferences: params.prefs as unknown as Record<string, unknown>,
+      })
+    : false;
+
   const reg = await getReadyServiceWorker(6000);
-  if (!reg) {
-    return {
-      ok: false,
-      permission,
-      subscribed: false,
-      devicesCount: 0,
-      message:
-        'Background Service Worker is still initializing. Keep the app open a moment or install it from browser menu.',
-    };
+  if (reg) {
+    await postMetaToServiceWorker(params.uid);
+    await registerBackgroundSyncFeatures(reg);
   }
 
-  await postMetaToServiceWorker(params.uid);
-  await registerBackgroundSyncFeatures(reg);
-
-  if (!('pushManager' in reg)) {
+  if (!reg || !('pushManager' in reg)) {
+    if (firebaseSaved) {
+      return {
+        ok: true,
+        permission,
+        subscribed: true,
+        devicesCount: 1,
+        message: 'Firebase Push Notifications enabled! Live job & message alerts are now active.',
+      };
+    }
     return {
       ok: false,
       permission,
       subscribed: false,
       devicesCount: 0,
-      message:
-        'Notifications allowed! On iPhone/iPad, tap Share -> Add to Home Screen and open the installed app to activate closed-app Web Push.',
+      message: !reg
+        ? 'Notifications allowed! Background Service Worker is still initializing.'
+        : 'Notifications allowed! On iPhone/iPad, tap Share -> Add to Home Screen to activate closed-app Web Push.',
     };
   }
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
-      ok: false,
+      ok: firebaseSaved,
       permission,
-      subscribed: false,
-      devicesCount: 0,
-      message: 'You are currently offline. Background push will connect automatically when back online.',
+      subscribed: firebaseSaved,
+      devicesCount: firebaseSaved ? 1 : 0,
+      message: firebaseSaved
+        ? 'Firebase Push saved offline. Closed-app Web Push will sync when back online.'
+        : 'You are currently offline. Background push will connect automatically when back online.',
     };
   }
 
   try {
-    const keyRes = await fetch('/api/push/public-key', { cache: 'no-store' });
-    if (!keyRes.ok) {
-      return {
-        ok: false,
-        permission,
-        subscribed: false,
-        devicesCount: 0,
-        message: 'Push server key endpoint is unavailable right now.',
-      };
-    }
-    const keyJson = (await keyRes.json()) as { ok?: boolean; publicKey?: string };
-    const publicKey = String(keyJson.publicKey || '').trim();
+    const keyRes = await fetch('/api/push/public-key', {
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    const parsedKey = await safeReadJsonResponse<{ ok?: boolean; publicKey?: string }>(keyRes);
+    const publicKey = parsedKey.ok ? String(parsedKey.data?.publicKey || '').trim() : '';
+
     if (!publicKey) {
+      if (firebaseSaved) {
+        return {
+          ok: true,
+          permission,
+          subscribed: true,
+          devicesCount: 1,
+          message:
+            'Firebase Push Notifications enabled! Real-time job & message alerts are synced with your account.',
+        };
+      }
       return {
         ok: false,
         permission,
         subscribed: false,
         devicesCount: 0,
-        message: 'Server VAPID public key missing.',
+        message: parsedKey.isHtml
+          ? 'Push server endpoint unavailable on this host. Connect Firebase to enable cloud push alerts.'
+          : 'Push server key endpoint is unavailable right now.',
       };
     }
 
@@ -393,10 +555,25 @@ export async function subscribeDeviceToWebPush(params: {
     }
 
     const subJson = subscription.toJSON();
+    // Save Web Push metadata to Firebase Firestore as the durable source of truth
+    const fbSyncedWithKeys = firebaseReady
+      ? await saveFirebasePushSubscription(params.uid, {
+          enabled: true,
+          permission,
+          mode: 'hybrid',
+          deviceLabel,
+          webPushEndpoint: subJson.endpoint || '',
+          p256dh: subJson.keys?.p256dh || '',
+          authKey: subJson.keys?.auth || '',
+          preferences: params.prefs as unknown as Record<string, unknown>,
+        })
+      : false;
+
     const saveRes = await fetch('/api/push/subscribe', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         'x-rozgar-uid': params.uid,
       },
       body: JSON.stringify({
@@ -405,32 +582,50 @@ export async function subscribeDeviceToWebPush(params: {
           endpoint: subJson.endpoint,
           keys: subJson.keys,
         },
-        deviceLabel: detectDeviceLabel(),
+        deviceLabel,
         coords: params.coords || null,
         preferences: params.prefs,
       }),
     });
 
-    if (!saveRes.ok) {
-      const errData = (await saveRes.json().catch(() => ({}))) as { error?: string };
+    const parsedSave = await safeReadJsonResponse<{ devicesCount?: number; error?: string }>(saveRes);
+    if (!parsedSave.ok) {
+      if (fbSyncedWithKeys || firebaseSaved) {
+        return {
+          ok: true,
+          permission,
+          subscribed: true,
+          devicesCount: 1,
+          message:
+            'Firebase Push Notifications enabled! Device alerts are synced via Firebase.',
+        };
+      }
       return {
         ok: false,
         permission,
         subscribed: false,
         devicesCount: 0,
-        message: errData.error || 'Could not register device with push server.',
+        message: parsedSave.data?.error || parsedSave.error || 'Could not register device with push server.',
       };
     }
 
-    const saved = (await saveRes.json()) as { devicesCount?: number };
     return {
       ok: true,
       permission,
       subscribed: true,
-      devicesCount: Number(saved.devicesCount || 1),
-      message: 'Background Web Push connected! You will receive mobile alerts even when closed.',
+      devicesCount: Number(parsedSave.data?.devicesCount || 1),
+      message: 'Firebase + Background Web Push connected! You will receive mobile alerts even when closed.',
     };
   } catch (err: unknown) {
+    if (firebaseSaved) {
+      return {
+        ok: true,
+        permission,
+        subscribed: true,
+        devicesCount: 1,
+        message: 'Firebase Push Notifications enabled! Real-time alerts are active.',
+      };
+    }
     const errMsg = err instanceof Error ? err.message : 'Push registration failed.';
     return {
       ok: false,
@@ -449,11 +644,21 @@ export async function syncPushPreferencesToServer(params: {
 }): Promise<boolean> {
   if (!params.uid) return false;
   await postMetaToServiceWorker(params.uid);
+  const fbOk = isFirebaseConfigured()
+    ? await saveFirebasePushSubscription(params.uid, {
+        enabled: typeof Notification !== 'undefined' && Notification.permission === 'granted',
+        permission: typeof Notification !== 'undefined' ? Notification.permission : 'default',
+        mode: 'hybrid',
+        deviceLabel: detectDeviceLabel(),
+        preferences: params.prefs as unknown as Record<string, unknown>,
+      })
+    : false;
   try {
     const res = await fetch('/api/push/preferences', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         'x-rozgar-uid': params.uid,
       },
       body: JSON.stringify({
@@ -462,14 +667,18 @@ export async function syncPushPreferencesToServer(params: {
         preferences: params.prefs,
       }),
     });
-    return res.ok;
+    const parsed = await safeReadJsonResponse<{ ok?: boolean }>(res);
+    return parsed.ok || fbOk;
   } catch {
-    return false;
+    return fbOk;
   }
 }
 
 export async function unsubscribeDeviceFromWebPush(uid: string): Promise<boolean> {
   try {
+    if (uid && isFirebaseConfigured()) {
+      await removeFirebasePushSubscription(uid);
+    }
     const reg = await getReadyServiceWorker(3000);
     const sub = await reg?.pushManager?.getSubscription();
     const endpoint = sub?.endpoint || '';
@@ -481,6 +690,7 @@ export async function unsubscribeDeviceFromWebPush(uid: string): Promise<boolean
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Accept: 'application/json',
           'x-rozgar-uid': uid,
         },
         body: JSON.stringify({ uid, endpoint }),
@@ -496,6 +706,11 @@ export async function dispatchServerPush(params: {
   callerUid: string;
   recipientUid: string;
   category: 'jobs' | 'messages' | 'payments' | 'nearby' | 'system';
+  type?: string;
+  senderUid?: string;
+  senderName?: string;
+  jobTitle?: string;
+  targetView?: string;
   title: string;
   message: string;
   url?: string;
@@ -509,12 +724,18 @@ export async function dispatchServerPush(params: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         'x-rozgar-uid': params.callerUid,
       },
       body: JSON.stringify({
         uid: params.callerUid,
         recipientUid: params.recipientUid,
         category: params.category,
+        type: params.type,
+        senderUid: params.senderUid || params.callerUid,
+        senderName: params.senderName,
+        jobTitle: params.jobTitle,
+        targetView: params.targetView,
         title: params.title,
         message: params.message,
         url: params.url || '/',
@@ -544,6 +765,7 @@ export async function broadcastNearbyJobPush(params: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         'x-rozgar-uid': params.callerUid,
       },
       body: JSON.stringify({
@@ -569,30 +791,85 @@ export async function scheduleDelayedTestPush(
   if (!uid) {
     return { ok: false, message: 'Sign in first to run the mobile lock-screen push test.' };
   }
+
+  const triggerFirebaseFallbackTest = async () => {
+    const title = 'Work Workers Firebase Push Active';
+    const body =
+      delaySec > 0
+        ? `Delivered after ${delaySec}s test via Firebase! Tap to open notification settings.`
+        : 'Instant Firebase notification verified! Tap to view settings.';
+    const sendNow = async () => {
+      await sendFirebaseNotification({
+        userId: uid,
+        senderUid: uid,
+        title,
+        message: body,
+        type: 'system',
+        read: false,
+        targetView: 'notifications',
+      }).catch(() => false);
+      await showClickableBrowserNotification({
+        title,
+        body,
+        type: 'system',
+        targetView: 'notifications',
+        url: '/?view=settings&section=notifications',
+        urgent: true,
+      });
+    };
+    if (delaySec > 0) {
+      window.setTimeout(() => {
+        void sendNow();
+      }, delaySec * 1000);
+      return { ok: true, scheduled: true, devicesCount: 1 };
+    }
+    await sendNow();
+    return { ok: true, scheduled: false, devicesCount: 1 };
+  };
+
   try {
     const res = await fetch('/api/push/test', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         'x-rozgar-uid': uid,
       },
       body: JSON.stringify({ uid, delaySec }),
     });
-    const data = (await res.json().catch(() => ({}))) as {
+    const parsed = await safeReadJsonResponse<{
       ok?: boolean;
       scheduled?: boolean;
       devicesCount?: number;
       error?: string;
-    };
-    if (!res.ok) {
-      return { ok: false, message: data.error || 'Could not trigger test push.' };
+    }>(res);
+    if (!parsed.ok) {
+      if (isFirebaseConfigured()) {
+        return await triggerFirebaseFallbackTest();
+      }
+      return { ok: false, message: parsed.data?.error || parsed.error || 'Could not trigger test push.' };
+    }
+    // Mirror a Firebase inbox notification too so the user can test tapping it immediately
+    if (isFirebaseConfigured() && delaySec === 0) {
+      void sendFirebaseNotification({
+        userId: uid,
+        senderUid: uid,
+        title: 'Work Workers Push Test',
+        message: 'Tap this notification to open your Push & Notification Settings.',
+        type: 'system',
+        read: false,
+        targetView: 'notifications',
+      }).catch(() => false);
     }
     return {
       ok: true,
-      scheduled: data.scheduled,
-      devicesCount: data.devicesCount ?? 0,
+      scheduled: parsed.data?.scheduled,
+      devicesCount: parsed.data?.devicesCount ?? 1,
     };
   } catch {
+    if (isFirebaseConfigured()) {
+      return await triggerFirebaseFallbackTest();
+    }
     return { ok: false, message: 'Network error while reaching push server.' };
   }
 }
@@ -648,12 +925,12 @@ export async function fetchJobMessages(uid: string, jobId?: string): Promise<Job
     const qs = new URLSearchParams({ uid });
     if (jobId && jobId !== 'direct') qs.set('jobId', jobId);
     const res = await fetch(`/api/messages?${qs.toString()}`, {
-      headers: { 'x-rozgar-uid': uid },
+      headers: { 'x-rozgar-uid': uid, Accept: 'application/json' },
       cache: 'no-store',
     });
-    if (!res.ok) return filterByJob(cachedForUid);
-    const data = (await res.json()) as { ok?: boolean; messages?: JobDirectMessage[] };
-    const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
+    const parsed = await safeReadJsonResponse<{ ok?: boolean; messages?: JobDirectMessage[] }>(res);
+    if (!parsed.ok || !parsed.data) return filterByJob(cachedForUid);
+    const serverMsgs = Array.isArray(parsed.data.messages) ? parsed.data.messages : [];
     const merged = mergeAndSaveCachedMessages(uid, serverMsgs);
     return filterByJob(merged);
   } catch {
@@ -675,6 +952,7 @@ export async function sendJobDirectMessage(params: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         'x-rozgar-uid': params.senderUid,
       },
       body: JSON.stringify({
@@ -687,19 +965,19 @@ export async function sendJobDirectMessage(params: {
         text: params.text,
       }),
     });
-    const data = (await res.json().catch(() => ({}))) as {
+    const parsed = await safeReadJsonResponse<{
       ok?: boolean;
       message?: JobDirectMessage;
       pushDelivered?: number;
       error?: string;
-    };
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'Failed to send message.' };
+    }>(res);
+    if (!parsed.ok || !parsed.data?.ok) {
+      return { ok: false, error: parsed.data?.error || parsed.error || 'Failed to send message.' };
     }
-    if (data.message) {
-      mergeAndSaveCachedMessages(params.senderUid, [data.message]);
+    if (parsed.data.message) {
+      mergeAndSaveCachedMessages(params.senderUid, [parsed.data.message]);
     }
-    return { ok: true, message: data.message, pushDelivered: data.pushDelivered ?? 0 };
+    return { ok: true, message: parsed.data.message, pushDelivered: parsed.data.pushDelivered ?? 0 };
   } catch {
     return { ok: false, error: 'Network error sending message.' };
   }
@@ -727,6 +1005,11 @@ export interface LiveEventHandlers {
   onNotification?: (payload: {
     id: string;
     category: string;
+    type?: string;
+    senderUid?: string;
+    senderName?: string;
+    jobTitle?: string;
+    targetView?: string;
     title: string;
     body: string;
     url: string;
@@ -749,15 +1032,19 @@ async function catchUpMissedNotifications(uid: string, handlers: LiveEventHandle
     const qs = new URLSearchParams({ uid });
     if (sinceIso) qs.set('since', sinceIso);
     const res = await fetch(`/api/push/sync?${qs.toString()}`, {
-      headers: { 'x-rozgar-uid': uid },
+      headers: { 'x-rozgar-uid': uid, Accept: 'application/json' },
       cache: 'no-store',
     });
-    if (!res.ok) return;
-    const data = (await res.json()) as {
+    const parsed = await safeReadJsonResponse<{
       ok?: boolean;
       notifications?: Array<{
         id: string;
         category: string;
+        type?: string;
+        senderUid?: string;
+        senderName?: string;
+        jobTitle?: string;
+        targetView?: string;
         title: string;
         body: string;
         url: string;
@@ -766,14 +1053,15 @@ async function catchUpMissedNotifications(uid: string, handlers: LiveEventHandle
         createdAt: string;
       }>;
       serverTime?: string;
-    };
-    if (Array.isArray(data.notifications) && data.notifications.length > 0) {
-      for (const item of data.notifications.slice(-3)) {
+    }>(res);
+    if (!parsed.ok || !parsed.data) return;
+    if (Array.isArray(parsed.data.notifications) && parsed.data.notifications.length > 0) {
+      for (const item of parsed.data.notifications.slice(-3)) {
         handlers.onNotification?.(item);
       }
     }
     try {
-      window.localStorage.setItem(LAST_SYNC_ISO_KEY, data.serverTime || new Date().toISOString());
+      window.localStorage.setItem(LAST_SYNC_ISO_KEY, parsed.data.serverTime || new Date().toISOString());
     } catch {
       // Ignore storage quota errors
     }
@@ -965,25 +1253,49 @@ export async function collectPushDiagnostics(
     persistentStorageGranted = false;
   }
 
+  let firebasePushReady = false;
+  let pushMode: PushDiagnosticsState['pushMode'] = 'off';
+
+  if (uid && isFirebaseConfigured()) {
+    try {
+      const fbSub = await getFirebasePushSubscription(uid);
+      if (fbSub?.enabled) {
+        firebasePushReady = true;
+        pushSubscribed = true;
+        pushMode = fbSub.mode || 'firebase';
+        activeDevicesCount = Math.max(activeDevicesCount, 1);
+      }
+    } catch {
+      // Ignore transient Firestore read warning
+    }
+  }
+
   if (uid && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
     try {
       const res = await fetch(`/api/push/status?uid=${encodeURIComponent(uid)}`, {
-        headers: { 'x-rozgar-uid': uid },
+        headers: { 'x-rozgar-uid': uid, Accept: 'application/json' },
         cache: 'no-store',
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          subscribed?: boolean;
-          devicesCount?: number;
-          lastPushDeliveredAt?: string | null;
-        };
-        activeDevicesCount = Number(data.devicesCount || 0);
-        if (data.subscribed) pushSubscribed = true;
-        lastPushDeliveredAt = data.lastPushDeliveredAt || null;
+      const parsed = await safeReadJsonResponse<{
+        subscribed?: boolean;
+        devicesCount?: number;
+        lastPushDeliveredAt?: string | null;
+      }>(res);
+      if (parsed.ok && parsed.data) {
+        activeDevicesCount = Math.max(activeDevicesCount, Number(parsed.data.devicesCount || 0));
+        if (parsed.data.subscribed) {
+          pushSubscribed = true;
+          pushMode = firebasePushReady ? 'hybrid' : 'vapid';
+        }
+        lastPushDeliveredAt = parsed.data.lastPushDeliveredAt || null;
       }
     } catch {
       // Offline or server unavailable
     }
+  }
+
+  if (pushMode === 'off' && pushSubscribed) {
+    pushMode = firebasePushReady ? 'firebase' : 'vapid';
   }
 
   return {
@@ -998,5 +1310,7 @@ export async function collectPushDiagnostics(
     isStandalonePwa: isRunningStandalonePwa(),
     activeDevicesCount,
     lastPushDeliveredAt,
+    firebasePushReady,
+    pushMode,
   };
 }

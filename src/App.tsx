@@ -43,6 +43,9 @@ import {
 import { getLanguageDir, getTranslations, LANGUAGES } from './i18n';
 import {
   adminAdjustUserWallet,
+  adminDeletePaymentRequest,
+  adminDeleteReferralCommission,
+  adminDeleteUserKyc,
   adminMarkCommissionUpiTransferred,
   adminModerateJob,
   adminResolveDispute,
@@ -158,6 +161,7 @@ import {
   type PlatformCommerceConfig,
   type PrivateUser,
   type ProfileGalleryPhoto,
+  type WalletPaymentRecord,
   type PublicProfile,
   type PushDiagnosticsState,
   type QualificationRecord,
@@ -180,6 +184,7 @@ import {
 } from './types';
 import { formatAccountRoleLabel, normalizeAccountRole } from './utils/accountRole';
 import {
+  BUILTIN_APP_DEFAULTS,
   clearUserAppearanceOverrides,
   getAccentHex,
   loadLocalAppDefaults,
@@ -239,27 +244,41 @@ import {
   toggleNotificationSaveFlag,
 } from './utils/notifications';
 import { hasActiveFormLock, subscribeFormLock } from './utils/formShield';
+import { toIsoTimestamp } from './utils/chatHelpers';
 import {
   cleanupExpiredFirebaseRecords,
   clearFirebaseSessionCache,
+  completeGoogleRedirectSignIn,
   deleteJobFromFirestore,
   fetchUserFromFirestore,
   getCurrentFirebaseUser,
   hasActiveFirebaseSession,
   hydrateFirebaseRuntimeConfig,
   isFirebaseConfigured,
+  markFirebaseChatMessageDelivered,
   markFirebaseNotificationRead,
   readFirebaseSessionCache,
+  recordFirestoreWalletPayment,
   saveFirebaseSessionCache,
+  sendFirebaseNotification,
   setRealtimeStatusOffline,
   signOutFirebase,
   startPresenceTracking,
   subscribeAllRealtimeStatuses,
   subscribeFirebaseAuthState,
   subscribeToAllUserChatMessages,
+  subscribeToAppAppearanceDefaults,
+  subscribeToFirestoreApplications,
   subscribeToFirestoreJobs,
+  subscribeToFirestorePublicProfiles,
+  subscribeToFirestoreReviews,
+  subscribeToFirestoreWalletPayments,
   subscribeToUserNotifications,
+  createFirestoreApplication,
+  createFirestoreReview,
+  updateFirestoreApplicationStatus,
   syncJobToFirestore,
+  syncUserToFirestore,
   updateRealtimeStatus,
   type FirebaseClientConfig,
   type RealtimeMemberStatus,
@@ -287,6 +306,7 @@ import {
   markStartupPermissionsSeen,
   saveNotificationPrefs,
   scheduleDelayedTestPush,
+  showClickableBrowserNotification,
   subscribeDeviceToWebPush,
   syncPushPreferencesToServer,
   unsubscribeDeviceFromWebPush,
@@ -296,9 +316,11 @@ import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import {
   calculateJobAcceptanceFee,
   captureReferralFromUrl,
+  checkEmployerJobPostAadhaar,
   clearPendingReferralCode,
   computeSharedAdminTreasury,
   computeWalletMetrics,
+  evaluateQualificationGate,
   evaluateUserSubscriptionAccess,
   generatePermanentReferralCode,
   getNetworkIdentityLabel,
@@ -357,7 +379,7 @@ import {
   WorkspaceConfirmModal,
   type WorkspaceConfirmRequest,
 } from './components/WorkspaceConfirmModal';
-import { AppIntroOverlay } from './components/AppIntroOverlay';
+import { IntroVideoModal } from './components/IntroVideoModal';
 import {
   markAppIntroSeen,
   readAppIntroSeen,
@@ -406,10 +428,20 @@ const VALID_VIEWS: AppView[] = [
   'referrals',
   'network',
   'admin',
+  'profile',
   'settings',
   'resume',
   'apply_job',
 ];
+
+const PROFILE_SECTIONS = new Set<SettingsSection>([
+  'profile',
+  'verification',
+  'reviews',
+  'social',
+  'saved_jobs',
+  'work_prefs',
+]);
 const VALID_SETTINGS_SECTIONS: SettingsSection[] = [
   'menu',
   'profile',
@@ -472,6 +504,21 @@ interface NavRouteState {
   jobId?: string | null;
   resumeUid?: string | null;
   applyJobId?: string | null;
+  overlay?: 'notifications' | 'chat' | 'job' | 'profile_history' | null;
+}
+
+function isHomeRoute(route: Pick<NavRouteState, 'view' | 'section'>): boolean {
+  return route.view === 'explore' && route.section === 'menu';
+}
+
+function areNavRoutesEqual(a: NavRouteState, b: NavRouteState): boolean {
+  return (
+    a.view === b.view &&
+    a.section === b.section &&
+    (a.view !== 'my_work' || a.workTab === b.workTab) &&
+    (a.view !== 'resume' || (a.resumeUid || null) === (b.resumeUid || null)) &&
+    (a.view !== 'apply_job' || (a.applyJobId || null) === (b.applyJobId || null))
+  );
 }
 
 function parseRouteFromUrl(): NavRouteState {
@@ -499,7 +546,9 @@ function parseRouteFromUrl(): NavRouteState {
   }
   const rawSection = (params.get('section') || 'menu') as SettingsSection;
   const section: SettingsSection =
-    view === 'settings' && VALID_SETTINGS_SECTIONS.includes(rawSection) ? rawSection : 'menu';
+    (view === 'settings' || view === 'profile') && VALID_SETTINGS_SECTIONS.includes(rawSection)
+      ? rawSection
+      : 'menu';
   const rawWorkTab = params.get('workTab');
   const workTab: 'hiring' | 'shifts' = rawWorkTab === 'shifts' ? 'shifts' : 'hiring';
   const jobId = params.get('job');
@@ -516,7 +565,7 @@ function buildUrlForRoute(route: NavRouteState): string {
   } else if (route.view !== 'explore') {
     params.set('view', route.view);
   }
-  if (route.view === 'settings' && route.section !== 'menu') {
+  if ((route.view === 'settings' || route.view === 'profile') && route.section !== 'menu') {
     params.set('section', route.section);
   }
   if (route.view === 'my_work' && route.workTab === 'shifts') {
@@ -567,7 +616,7 @@ export default function App() {
   const startupTabAppliedRef = useRef<boolean>(false);
   const userNavigatedRef = useRef<boolean>(false);
 
-  // Global Sheet Defaults & Personal User Appearance Overrides
+  // Global Firebase Defaults & Personal User Appearance Overrides
   const [localAppDefaultsCache, setLocalAppDefaultsCache] =
     useState<Partial<AppAppearanceDefaults> | null>(() => loadLocalAppDefaults());
   const [userOverrides, setUserOverrides] = useState<UserAppearanceOverrides>(() =>
@@ -645,7 +694,9 @@ export default function App() {
   const [adminAllJobs, setAdminAllJobs] = useState<Job[]>([]);
   const [jobsLoading, setJobsLoading] = useState(true);
   const [publicProfiles, setPublicProfiles] = useState<PublicProfile[]>([]);
+  const [firestorePublicProfiles, setFirestorePublicProfiles] = useState<PublicProfile[]>([]);
   const [reviews, setReviews] = useState<Review[]>([]);
+  const [firestoreReviews, setFirestoreReviews] = useState<Review[]>([]);
   const [myPublicProfile, setMyPublicProfile] = useState<PublicProfile | null>(
     () => firebaseSessionInit?.publicProfile || cachedSessionInit?.publicProfile || null
   );
@@ -653,6 +704,8 @@ export default function App() {
     () => firebaseSessionInit?.privateUser || cachedSessionInit?.privateUser || null
   );
   const [applications, setApplications] = useState<Application[]>([]);
+  const [firestoreApplications, setFirestoreApplications] = useState<Application[]>([]);
+  const [firestoreWalletPayments, setFirestoreWalletPayments] = useState<WalletPaymentRecord[]>([]);
   const [myTransactions, setMyTransactions] = useState<Transaction[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [liveMemberStatuses, setLiveMemberStatuses] = useState<Record<string, RealtimeMemberStatus>>({});
@@ -720,6 +773,8 @@ export default function App() {
   } | null>(null);
   const [forceDepositOpen, setForceDepositOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [toastAction, setToastAction] = useState<{ label?: string; onClick: () => void } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [appDialog, setAppDialog] = useState<AppDialogConfig | null>(null);
   const [appDialogBusy, setAppDialogBusy] = useState(false);
   const [profileHistoryTarget, setProfileHistoryTarget] = useState<{
@@ -758,10 +813,15 @@ export default function App() {
     isStandalonePwa: false,
     activeDevicesCount: 0,
     lastPushDeliveredAt: null,
+    firebasePushReady: false,
+    pushMode: 'off',
   });
   const [startupSheetOpen, setStartupSheetOpen] = useState(false);
   const [activeMessageTarget, setActiveMessageTarget] =
     useState<ActiveJobMessageTarget | null>(null);
+  const [messageBackLabel, setMessageBackLabel] = useState<string | null>(null);
+  const messageReturnTargetRef = useRef<'notifications' | null>(null);
+  const jobReturnTargetRef = useRef<'notifications' | null>(null);
   const [incomingJobMessages, setIncomingJobMessages] = useState<JobDirectMessage[]>([]);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [runtimeMapsApiKey, setRuntimeMapsApiKey] = useState<string>('');
@@ -822,11 +882,36 @@ export default function App() {
     };
   }, []);
 
-  // Effective Global Appearance & Startup Values (User Override ?? Sheet Default ?? Built-in 450 DPI)
-  const sheetAppDefaults = useMemo(
-    () => parseSheetAppearanceDefaults(publicConfig, localAppDefaultsCache),
-    [publicConfig, localAppDefaultsCache]
-  );
+  // Live Global Default View & Style Settings from Firebase Firestore (works for guests & signed-in users)
+  const [firebaseAppDefaults, setFirebaseAppDefaults] =
+    useState<Partial<AppAppearanceDefaults> | null>(null);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured()) return;
+    const unsub = subscribeToAppAppearanceDefaults((remoteDefaults) => {
+      if (!remoteDefaults) return;
+      const mergedDefaults: AppAppearanceDefaults = {
+        ...BUILTIN_APP_DEFAULTS,
+        ...remoteDefaults,
+      };
+      setFirebaseAppDefaults(mergedDefaults);
+      setLocalAppDefaultsCache(mergedDefaults);
+      saveLocalAppDefaults(mergedDefaults);
+    });
+    return () => {
+      unsub();
+    };
+  }, [firebaseRuntimeReady]);
+
+  // Effective Global Appearance & Startup Values (User Override ?? Firebase DB Default ?? Local Cache ?? Built-in 450 DPI)
+  const sheetAppDefaults = useMemo(() => {
+    const base = parseSheetAppearanceDefaults(publicConfig, localAppDefaultsCache);
+    if (!firebaseAppDefaults) return base;
+    return {
+      ...base,
+      ...firebaseAppDefaults,
+    };
+  }, [publicConfig, localAppDefaultsCache, firebaseAppDefaults]);
 
   const dpiScale: AppDpiScale = userOverrides.dpiScale ?? sheetAppDefaults.dpiScale;
   const themeMode: ThemeMode = userOverrides.themeMode ?? sheetAppDefaults.themeMode;
@@ -901,10 +986,21 @@ export default function App() {
     );
   }, [isAdmin, myPublicProfile?.referralCode, myPublicProfile?.displayName, user?.displayName, uid]);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => setToast(null), 3400);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, action?: { label?: string; onClick: () => void }) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast(msg);
+      setToastAction(action || null);
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+        setToastAction(null);
+        toastTimerRef.current = null;
+      }, action ? 5500 : 3400);
+    },
+    []
+  );
 
   const showErrorDialog = useCallback(
     (title: string, err: unknown, onRetry?: () => void | Promise<void>) => {
@@ -1126,7 +1222,7 @@ export default function App() {
       }
     ) => {
       const nextSection: SettingsSection =
-        nextView === 'settings' ? opts?.section ?? 'menu' : 'menu';
+        nextView === 'settings' || nextView === 'profile' ? opts?.section ?? 'menu' : 'menu';
       const nextWorkTab: 'hiring' | 'shifts' =
         nextView === 'my_work' ? opts?.workTab ?? routeRef.current.workTab : routeRef.current.workTab;
       const nextResumeUid: string | null =
@@ -1135,20 +1231,39 @@ export default function App() {
         nextView === 'apply_job' ? opts?.applyJobId ?? routeRef.current.applyJobId ?? null : null;
 
       const prev = routeRef.current;
-      const isSameRoute =
-        prev.view === nextView &&
-        prev.section === nextSection &&
-        (nextView !== 'my_work' || prev.workTab === nextWorkTab) &&
-        (nextView !== 'resume' || prev.resumeUid === nextResumeUid) &&
-        (nextView !== 'apply_job' || prev.applyJobId === nextApplyJobId);
+      const nextRouteCandidate: NavRouteState = {
+        view: nextView,
+        section: nextSection,
+        workTab: nextWorkTab,
+        jobId: null,
+        resumeUid: nextResumeUid,
+        applyJobId: nextApplyJobId,
+        overlay: null,
+      };
+      const isSameRoute = areNavRoutesEqual(prev, nextRouteCandidate);
+      const goingHome = isHomeRoute({ view: nextView, section: nextSection }) && !opts?.keepJobDrawer;
 
       if (!opts?.replace) {
         userNavigatedRef.current = true;
       }
 
-      if (!opts?.replace && !isSameRoute) {
-        setNavHistory((stack) => [...stack.slice(-24), { ...prev, jobId: null }]);
+      if (goingHome) {
+        // Arriving at Home always resets the entire back-navigation stack
+        setNavHistory([]);
+      } else if (!opts?.replace && !isSameRoute) {
+        setNavHistory((stack) => {
+          const cleanPrev: NavRouteState = { ...prev, jobId: null, overlay: null };
+          if (stack.length > 0 && areNavRoutesEqual(stack[stack.length - 1], cleanPrev)) {
+            return stack;
+          }
+          return [...stack.slice(-24), cleanPrev];
+        });
       }
+
+      // Clear overlay return contexts on page navigation so Back never jumps to stale drawers
+      messageReturnTargetRef.current = null;
+      setMessageBackLabel(null);
+      jobReturnTargetRef.current = null;
 
       if (!opts?.keepJobDrawer) {
         setSelectedJob(null);
@@ -1181,12 +1296,13 @@ export default function App() {
         jobId: opts?.keepJobDrawer ? prev.jobId : null,
         resumeUid: nextResumeUid,
         applyJobId: nextApplyJobId,
+        overlay: opts?.keepJobDrawer && prev.jobId ? 'job' : null,
       };
 
       if (typeof window !== 'undefined') {
         const nextUrl = buildUrlForRoute(nextRoute);
         try {
-          if (opts?.replace || isSameRoute) {
+          if (goingHome || opts?.replace || isSameRoute) {
             window.history.replaceState(nextRoute, '', nextUrl);
           } else {
             window.history.pushState(nextRoute, '', nextUrl);
@@ -1202,7 +1318,8 @@ export default function App() {
 
   const openSettingsSubscreen = useCallback(
     (section: SettingsSection) => {
-      navigateTo('settings', { section });
+      const targetView: AppView = PROFILE_SECTIONS.has(section) ? 'profile' : 'settings';
+      navigateTo(targetView, { section });
     },
     [navigateTo]
   );
@@ -1218,16 +1335,115 @@ export default function App() {
 
   const openApplyJobPage = useCallback(
     (job: Job) => {
+      if (user && !isAdmin && !hasVerifiedAadhaarKyc(myPublicProfile, myPrivateUser)) {
+        const status =
+          myPrivateUser?.verificationStatus || myPublicProfile?.verificationStatus || 'unverified';
+        setAppDialog({
+          tone: status === 'pending' ? 'info' : 'confirm',
+          title:
+            status === 'pending'
+              ? 'KYC Verification Pending Approval'
+              : status === 'rejected'
+              ? 'KYC Re-Verification Required'
+              : 'Verify KYC to Apply for Jobs',
+          description:
+            status === 'pending'
+              ? 'Your KYC documents are under Admin review. You can browse all jobs freely and apply as soon as Admin approves your KYC.'
+              : 'Please complete quick Aadhaar KYC verification (saved securely in Google Sheets & Drive) before applying to this job.',
+          confirmLabel: status === 'pending' ? 'View KYC Status' : 'Complete KYC Now',
+          cancelLabel: 'Keep Browsing',
+          onConfirm: () => openSettingsSubscreen('verification'),
+        });
+        return;
+      }
       setSelectedJob(null);
       navigateTo('apply_job', { applyJobId: job.id });
     },
-    [navigateTo]
+    [user, isAdmin, myPublicProfile, myPrivateUser, navigateTo, openSettingsSubscreen]
   );
 
-  const openJobDetails = useCallback((job: Job) => {
+  const pushOverlayHistory = useCallback((overlay: NonNullable<NavRouteState['overlay']>) => {
+    if (typeof window === 'undefined') return;
+    const nextRoute: NavRouteState = { ...routeRef.current, overlay };
+    try {
+      window.history.pushState(nextRoute, '', buildUrlForRoute(nextRoute));
+    } catch {
+      // Ignore history restrictions
+    }
+  }, []);
+
+  const openNotificationsDrawer = useCallback(() => {
+    setNotifOpen(true);
+    pushOverlayHistory('notifications');
+  }, [pushOverlayHistory]);
+
+  const closeNotificationsDrawer = useCallback((opts?: { fromPopState?: boolean }) => {
+    setNotifOpen(false);
+    if (!opts?.fromPopState && typeof window !== 'undefined') {
+      const nextRoute: NavRouteState = { ...routeRef.current, overlay: null };
+      try {
+        window.history.replaceState(nextRoute, '', buildUrlForRoute(nextRoute));
+      } catch {
+        // Ignore history restrictions
+      }
+    }
+  }, []);
+
+  const openMessageDrawer = useCallback(
+    (target: ActiveJobMessageTarget, opts?: { fromNotifications?: boolean }) => {
+      if (opts?.fromNotifications) {
+        messageReturnTargetRef.current = 'notifications';
+        setMessageBackLabel('Notifications');
+        setNotifOpen(false);
+      } else {
+        messageReturnTargetRef.current = null;
+        setMessageBackLabel(null);
+      }
+      setActiveMessageTarget(target);
+      pushOverlayHistory('chat');
+    },
+    [pushOverlayHistory]
+  );
+
+  const closeMessageDrawer = useCallback((opts?: { fromPopState?: boolean; skipReturn?: boolean }) => {
+    const returnTarget = opts?.skipReturn ? null : messageReturnTargetRef.current;
+    messageReturnTargetRef.current = null;
+    setMessageBackLabel(null);
+    setActiveMessageTarget(null);
+
+    if (returnTarget === 'notifications') {
+      setNotifOpen(true);
+      if (typeof window !== 'undefined') {
+        const nextRoute: NavRouteState = { ...routeRef.current, overlay: 'notifications' };
+        try {
+          window.history.replaceState(nextRoute, '', buildUrlForRoute(nextRoute));
+        } catch {
+          // Ignore history restrictions
+        }
+      }
+      return;
+    }
+
+    if (!opts?.fromPopState && typeof window !== 'undefined') {
+      const nextRoute: NavRouteState = { ...routeRef.current, overlay: null };
+      try {
+        window.history.replaceState(nextRoute, '', buildUrlForRoute(nextRoute));
+      } catch {
+        // Ignore history restrictions
+      }
+    }
+  }, []);
+
+  const openJobDetails = useCallback((job: Job, opts?: { fromNotifications?: boolean }) => {
+    if (opts?.fromNotifications) {
+      jobReturnTargetRef.current = 'notifications';
+      setNotifOpen(false);
+    } else {
+      jobReturnTargetRef.current = null;
+    }
     setSelectedJob(job);
     if (typeof window !== 'undefined') {
-      const nextRoute: NavRouteState = { ...routeRef.current, jobId: job.id };
+      const nextRoute: NavRouteState = { ...routeRef.current, jobId: job.id, overlay: 'job' };
       try {
         window.history.pushState(nextRoute, '', buildUrlForRoute(nextRoute));
       } catch {
@@ -1236,11 +1452,27 @@ export default function App() {
     }
   }, []);
 
-  const closeJobDetails = useCallback(() => {
+  const closeJobDetails = useCallback((opts?: { fromPopState?: boolean; skipReturn?: boolean }) => {
+    const returnTarget = opts?.skipReturn ? null : jobReturnTargetRef.current;
+    jobReturnTargetRef.current = null;
     setSelectedJob(null);
     setAutoResumeApply(false);
-    if (typeof window !== 'undefined') {
-      const nextRoute: NavRouteState = { ...routeRef.current, jobId: null };
+
+    if (returnTarget === 'notifications') {
+      setNotifOpen(true);
+      if (typeof window !== 'undefined') {
+        const nextRoute: NavRouteState = { ...routeRef.current, jobId: null, overlay: 'notifications' };
+        try {
+          window.history.replaceState(nextRoute, '', buildUrlForRoute(nextRoute));
+        } catch {
+          // Ignore history restrictions
+        }
+      }
+      return;
+    }
+
+    if (!opts?.fromPopState && typeof window !== 'undefined') {
+      const nextRoute: NavRouteState = { ...routeRef.current, jobId: null, overlay: null };
       try {
         window.history.replaceState(nextRoute, '', buildUrlForRoute(nextRoute));
       } catch {
@@ -1256,6 +1488,7 @@ export default function App() {
     ratingTarget,
     inviteWorkerTarget,
     profileHistoryTarget,
+    activeMessageTarget,
     selectedJob,
     shareAppModalOpen,
     syncQueueOpen,
@@ -1271,6 +1504,7 @@ export default function App() {
     ratingTarget,
     inviteWorkerTarget,
     profileHistoryTarget,
+    activeMessageTarget,
     selectedJob,
     shareAppModalOpen,
     syncQueueOpen,
@@ -1323,6 +1557,10 @@ export default function App() {
       setInviteWorkerTarget(null);
       return true;
     }
+    if (o.activeMessageTarget) {
+      closeMessageDrawer();
+      return true;
+    }
     if (o.profileHistoryTarget) {
       setProfileHistoryTarget(null);
       return true;
@@ -1340,7 +1578,7 @@ export default function App() {
       return true;
     }
     if (o.notifOpen) {
-      setNotifOpen(false);
+      closeNotificationsDrawer();
       return true;
     }
     if (o.mobileDrawerOpen) {
@@ -1354,28 +1592,42 @@ export default function App() {
       return true;
     }
     return false;
-  }, [closeJobDetails]);
+  }, [closeJobDetails, closeMessageDrawer, closeNotificationsDrawer]);
 
   const handleResetHomeNavigation = useCallback(() => {
+    messageReturnTargetRef.current = null;
+    setMessageBackLabel(null);
+    jobReturnTargetRef.current = null;
     setNavHistory([]);
     setSelectedJob(null);
+    setActiveMessageTarget(null);
     setNotifOpen(false);
+    setSyncQueueOpen(false);
+    setMobileDrawerOpen(false);
     setShareAppModalOpen(false);
     setProfileHistoryTarget(null);
     setInviteWorkerTarget(null);
     setRatingTarget(null);
+    setSettlementModal(null);
+    setAppDialog(null);
+    setWorkspaceConfirm(null);
     setPostModalOpen(false);
     setActiveDraft(null);
     setEditingJob(null);
     setActiveView('explore');
     setSettingsSection('menu');
     setMyWorkTab('hiring');
+    setActiveResumeUid(null);
+    setActiveApplyJobId(null);
     if (typeof window !== 'undefined') {
       const cleanRoute: NavRouteState = {
         view: 'explore',
         section: 'menu',
         workTab: 'hiring',
         jobId: null,
+        resumeUid: null,
+        applyJobId: null,
+        overlay: null,
       };
       try {
         window.history.replaceState(cleanRoute, '', window.location.pathname || '/');
@@ -1398,35 +1650,55 @@ export default function App() {
       return;
     }
 
-    if (activeView === 'explore') {
-      if (selectedJob) {
-        closeJobDetails();
-      }
+    if (activeView === 'explore' && settingsSection === 'menu') {
+      messageReturnTargetRef.current = null;
+      setMessageBackLabel(null);
+      jobReturnTargetRef.current = null;
+      setNavHistory([]);
+      if (activeMessageTarget) closeMessageDrawer({ skipReturn: true });
+      if (selectedJob) closeJobDetails({ skipReturn: true });
+      if (notifOpen) closeNotificationsDrawer();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       navigateTo('explore', { section: 'menu' });
     }
-  }, [activeView, selectedJob, closeJobDetails, navigateTo, handleResetHomeNavigation]);
+  }, [
+    activeView,
+    settingsSection,
+    activeMessageTarget,
+    selectedJob,
+    notifOpen,
+    closeMessageDrawer,
+    closeJobDetails,
+    closeNotificationsDrawer,
+    navigateTo,
+    handleResetHomeNavigation,
+  ]);
 
   const handleGoBack = useCallback(() => {
     if (dismissTopmostOverlay()) return;
 
-    if (activeView === 'settings' && settingsSection !== 'menu') {
-      navigateTo('settings', { section: 'menu', replace: true });
-      return;
-    }
-
-    if (navHistory.length > 0) {
-      const prev = navHistory[navHistory.length - 1];
-      setNavHistory((stack) => stack.slice(0, -1));
-      setActiveView(prev.view);
-      setSettingsSection(prev.section);
-      setMyWorkTab(prev.workTab);
-      setActiveResumeUid(prev.resumeUid || null);
-      setActiveApplyJobId(prev.applyJobId || null);
+    if ((activeView === 'settings' || activeView === 'profile') && settingsSection !== 'menu') {
+      const menuRoute: NavRouteState = {
+        view: activeView,
+        section: 'menu',
+        workTab: routeRef.current.workTab,
+        jobId: null,
+        resumeUid: null,
+        applyJobId: null,
+        overlay: null,
+      };
+      // Drop duplicate parent menu entry from navHistory so next Back goes straight to Home
+      setNavHistory((stack) => {
+        if (stack.length > 0 && areNavRoutesEqual(stack[stack.length - 1], menuRoute)) {
+          return stack.slice(0, -1);
+        }
+        return stack;
+      });
+      setSettingsSection('menu');
       if (typeof window !== 'undefined') {
         try {
-          window.history.replaceState(prev, '', buildUrlForRoute({ ...prev, jobId: null }));
+          window.history.replaceState(menuRoute, '', buildUrlForRoute(menuRoute));
         } catch {
           // Ignore
         }
@@ -1435,8 +1707,29 @@ export default function App() {
       return;
     }
 
-    if (activeView !== 'explore') {
-      navigateTo('explore', { replace: true });
+    if (navHistory.length > 0) {
+      const prev = navHistory[navHistory.length - 1];
+      const nextIsHome = isHomeRoute(prev);
+      setNavHistory((stack) => (nextIsHome ? [] : stack.slice(0, -1)));
+      setActiveView(prev.view);
+      setSettingsSection(prev.section);
+      setMyWorkTab(prev.workTab);
+      setActiveResumeUid(prev.resumeUid || null);
+      setActiveApplyJobId(prev.applyJobId || null);
+      if (typeof window !== 'undefined') {
+        const cleanPrev: NavRouteState = { ...prev, jobId: null, overlay: null };
+        try {
+          window.history.replaceState(cleanPrev, '', buildUrlForRoute(cleanPrev));
+        } catch {
+          // Ignore
+        }
+        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      }
+      return;
+    }
+
+    if (activeView !== 'explore' || settingsSection !== 'menu') {
+      navigateTo('explore', { section: 'menu', replace: true });
     }
   }, [activeView, settingsSection, navHistory, dismissTopmostOverlay, navigateTo]);
 
@@ -1979,14 +2272,26 @@ export default function App() {
     if (!user || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     if (params.get('action') === 'post') {
-      setPostModalOpen(true);
       params.delete('action');
       const nextUrl = params.toString()
         ? `${window.location.pathname}?${params.toString()}`
         : window.location.pathname;
       window.history.replaceState({}, '', nextUrl);
+      if (checkEmployerJobPostAadhaar(myPublicProfile, myPrivateUser).allowed) {
+        setPostModalOpen(true);
+      } else {
+        const check = checkEmployerJobPostAadhaar(myPublicProfile, myPrivateUser);
+        setAppDialog({
+          tone: check.status === 'pending' ? 'info' : 'confirm',
+          title: check.title,
+          description: check.description,
+          confirmLabel: check.ctaLabel,
+          cancelLabel: 'Later',
+          onConfirm: () => openSettingsSubscreen('verification'),
+        });
+      }
     }
-  }, [user]);
+  }, [user, myPublicProfile, myPrivateUser, openSettingsSubscreen]);
 
   // Hydrate signed-in user's personal appearance overrides if stored on their Sheet row
   useEffect(() => {
@@ -2139,6 +2444,73 @@ export default function App() {
     return Object.values(map);
   }, [publicJobs, firestoreJobs, employerJobs]);
 
+  // Merged Applications (Firebase Firestore real-time primary + local/Apps Script fallback)
+  const mergedApplications = useMemo(() => {
+    const map: Record<string, Application> = {};
+    for (const a of applications) {
+      if (a?.id) map[a.id] = a;
+    }
+    for (const a of firestoreApplications) {
+      if (a?.id) map[a.id] = map[a.id] ? { ...map[a.id], ...a } : a;
+    }
+    return Object.values(map).sort(
+      (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+    );
+  }, [applications, firestoreApplications]);
+
+  // Merged Reviews (Firebase Firestore real-time primary + local/Apps Script fallback)
+  const mergedReviews = useMemo(() => {
+    const map: Record<string, Review> = {};
+    for (const r of reviews) {
+      if (r?.id) map[r.id] = r;
+    }
+    for (const r of firestoreReviews) {
+      if (r?.id) map[r.id] = map[r.id] ? { ...map[r.id], ...r } : r;
+    }
+    return Object.values(map).sort(
+      (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+    );
+  }, [reviews, firestoreReviews]);
+
+  // Merged Public Profiles (Apps Script + live Firestore /users_public + own optimistic profile)
+  const mergedPublicProfiles = useMemo(() => {
+    const map: Record<string, PublicProfile> = {};
+    for (const p of publicProfiles) {
+      if (p?.uid) map[p.uid] = p;
+    }
+    for (const p of firestorePublicProfiles) {
+      if (!p?.uid) continue;
+      map[p.uid] = map[p.uid]
+        ? {
+            ...map[p.uid],
+            ...p,
+            email: p.email || map[p.uid].email,
+            displayName: p.displayName || map[p.uid].displayName,
+            avatarUrl: p.avatarUrl || map[p.uid].avatarUrl,
+            city: p.city || map[p.uid].city,
+            businessName: p.businessName || map[p.uid].businessName,
+            skills: p.skills && p.skills.length > 0 ? p.skills : map[p.uid].skills,
+          }
+        : p;
+    }
+    if (myPublicProfile?.uid && myPublicProfile.isPublic !== false) {
+      const ownEmail = (myPublicProfile.email || myPrivateUser?.email || user?.email || '')
+        .trim()
+        .toLowerCase();
+      map[myPublicProfile.uid] = map[myPublicProfile.uid]
+        ? {
+            ...map[myPublicProfile.uid],
+            ...myPublicProfile,
+            email: ownEmail || map[myPublicProfile.uid].email,
+          }
+        : {
+            ...myPublicProfile,
+            ...(ownEmail ? { email: ownEmail } : {}),
+          };
+    }
+    return Object.values(map);
+  }, [publicProfiles, firestorePublicProfiles, myPublicProfile, myPrivateUser?.email, user?.email]);
+
   // Honor shared job deep links (?job=<id>) once jobs load
   useEffect(() => {
     if (!pendingDeepLinkJobId || mergedJobs.length === 0) return;
@@ -2149,16 +2521,53 @@ export default function App() {
     }
   }, [pendingDeepLinkJobId, mergedJobs]);
 
-  // Sync browser Back / Forward buttons (popstate) with overlays and routes
+  // Sync browser/hardware Back & Forward buttons (popstate) with overlays, chat->notifications return, and Home reset
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onPopState = (e: PopStateEvent) => {
-      const state = (e.state as NavRouteState | null) || parseRouteFromUrl();
-      // If a topmost non-URL overlay is open, close it cleanly first
       const o = overlayStateRef.current;
-      if (o.appDialog || o.workspaceConfirm || o.ratingTarget || o.profileHistoryTarget || o.notifOpen || o.postModalOpen || o.authModalOpen) {
+      // 1. If a topmost modal/overlay is open, close it cleanly before changing route
+      if (
+        o.appDialog ||
+        o.workspaceConfirm ||
+        o.settlementModal ||
+        o.authModalOpen ||
+        o.ratingTarget ||
+        o.inviteWorkerTarget ||
+        o.profileHistoryTarget ||
+        o.shareAppModalOpen ||
+        o.syncQueueOpen ||
+        o.mobileDrawerOpen ||
+        o.postModalOpen
+      ) {
         dismissTopmostOverlay();
         return;
+      }
+      if (o.activeMessageTarget) {
+        closeMessageDrawer({ fromPopState: true });
+        return;
+      }
+      if (o.selectedJob) {
+        closeJobDetails({ fromPopState: true });
+        return;
+      }
+      if (o.notifOpen) {
+        closeNotificationsDrawer({ fromPopState: true });
+        return;
+      }
+
+      const state = (e.state as NavRouteState | null) || parseRouteFromUrl();
+      if (isHomeRoute(state)) {
+        setNavHistory([]);
+      } else {
+        setNavHistory((stack) => {
+          for (let i = stack.length - 1; i >= 0; i -= 1) {
+            if (areNavRoutesEqual(stack[i], state)) {
+              return stack.slice(0, i);
+            }
+          }
+          return stack;
+        });
       }
       setActiveView(state.view);
       setSettingsSection(state.section);
@@ -2175,7 +2584,20 @@ export default function App() {
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [dismissTopmostOverlay, mergedJobs]);
+  }, [dismissTopmostOverlay, closeMessageDrawer, closeJobDetails, closeNotificationsDrawer, mergedJobs]);
+
+  // Keyboard Escape key closes topmost overlay/drawer (returns Chat -> Notifications automatically)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (dismissTopmostOverlay()) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [dismissTopmostOverlay]);
 
   const appliedJobIds = useMemo(
     () => new Set(applications.filter((a) => a.workerId === uid).map((a) => a.jobId)),
@@ -2571,13 +2993,16 @@ export default function App() {
 
   const handleSignOut = async () => {
     const signingOutUid = uid;
-    if (signingOutUid) {
-      await setRealtimeStatusOffline(signingOutUid);
+    try {
+      if (signingOutUid) {
+        await setRealtimeStatusOffline(signingOutUid).catch(() => {});
+      }
+    } catch {
+      // Non-fatal presence update
     }
-    await signOutFirebase();
-    clearFirebaseSessionCache();
-    await signOutSimple();
-    await clearPrivateLocalCache(getAppsScriptUrl());
+
+    // Clear React auth state FIRST so all Firestore/RTDB listeners unsubscribe
+    // cleanly before the Firebase Auth token is revoked (prevents permission-denied errors).
     lockAppController();
     setControllerUnlocked(false);
     setUser(null);
@@ -2587,6 +3012,15 @@ export default function App() {
     setApplications([]);
     setMyTransactions([]);
     setNotifications([]);
+    setIncomingJobMessages([]);
+    messageReturnTargetRef.current = null;
+    setMessageBackLabel(null);
+    jobReturnTargetRef.current = null;
+    setNotifOpen(false);
+    setActiveMessageTarget(null);
+    setFirestoreApplications([]);
+    setFirestoreWalletPayments([]);
+    setFirestorePublicProfiles([]);
     setConnections([]);
     setDriveFiles([]);
     setPaymentRequests([]);
@@ -2596,6 +3030,7 @@ export default function App() {
     setAdminUsers([]);
     setAdminAllJobs([]);
     setAdminTransactions([]);
+    memberAutoCreditPassRef.current = '';
     if (cachedSnapshotRef.current) {
       cachedSnapshotRef.current = {
         ...cachedSnapshotRef.current,
@@ -2615,9 +3050,19 @@ export default function App() {
         adminTransactions: [],
       };
     }
-    setCacheQuickIndex(readCacheQuickIndex());
     initialNotifLoadedRef.current = false;
     seenNotifIdsRef.current.clear();
+
+    // Yield one tick so React flushes effect cleanups before revoking auth
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+
+    clearFirebaseSessionCache();
+    await Promise.allSettled([
+      signOutFirebase(),
+      signOutSimple(),
+      clearPrivateLocalCache(getAppsScriptUrl()),
+    ]);
+    setCacheQuickIndex(readCacheQuickIndex());
     showToast('Signed out of Work Workers.');
     void refreshAllData({ silent: true });
   };
@@ -2969,6 +3414,146 @@ export default function App() {
     }).then(() => refreshPushDiagnostics());
   }, [uid, userCoords, refreshPushDiagnostics]);
 
+  const openNotificationTarget = useCallback(
+    (params: {
+      target?: string;
+      type?: string;
+      jobId?: string;
+      jobTitle?: string;
+      senderUid?: string;
+      senderName?: string;
+      title?: string;
+      url?: string;
+      fromNotifications?: boolean;
+    }) => {
+      let parsedView = params.target || '';
+      let parsedJobId = params.jobId || '';
+      let parsedPeerUid = params.senderUid || '';
+      let parsedPeerName = params.senderName || '';
+      let parsedJobTitle = params.jobTitle || '';
+      let parsedSection = '';
+      let parsedWorkTab: 'hiring' | 'shifts' | undefined;
+
+      if (params.url) {
+        try {
+          const parsedUrl = new URL(params.url, window.location.origin);
+          if (!parsedView) parsedView = parsedUrl.searchParams.get('view') || '';
+          if (!parsedJobId) parsedJobId = parsedUrl.searchParams.get('job') || '';
+          if (!parsedPeerUid) parsedPeerUid = parsedUrl.searchParams.get('peer') || '';
+          if (!parsedPeerName) parsedPeerName = parsedUrl.searchParams.get('peerName') || '';
+          if (!parsedJobTitle) parsedJobTitle = parsedUrl.searchParams.get('jobTitle') || '';
+          parsedSection = parsedUrl.searchParams.get('section') || '';
+          const wt = parsedUrl.searchParams.get('workTab');
+          if (wt === 'hiring' || wt === 'shifts') parsedWorkTab = wt;
+        } catch {
+          // Ignore malformed relative URL
+        }
+      }
+
+      const rawType = (params.type || '').toLowerCase();
+      const isChatNotif =
+        rawType === 'job_message' ||
+        rawType === 'message' ||
+        parsedView === 'chat' ||
+        parsedView === 'messages';
+
+      // 1. Direct message notification -> open exact JobMessageDrawer chat thread
+      if (isChatNotif && parsedPeerUid && parsedPeerUid !== 'system' && parsedPeerUid !== uid) {
+        const peerProfile = mergedPublicProfiles.find((p) => p.uid === parsedPeerUid);
+        const matchedJob =
+          parsedJobId && parsedJobId !== 'direct'
+            ? mergedJobs.find((j) => j.id === parsedJobId)
+            : undefined;
+        const resolvedPeerName =
+          parsedPeerName ||
+          peerProfile?.displayName ||
+          (params.title
+            ? params.title.replace(/^New message from\s+/i, '').split('·')[0].trim()
+            : '') ||
+          'Member';
+        const resolvedJobTitle = parsedJobTitle || matchedJob?.title || 'Direct Chat';
+        openMessageDrawer(
+          {
+            jobId: parsedJobId || 'direct',
+            jobTitle: resolvedJobTitle,
+            recipientUid: parsedPeerUid,
+            recipientName: resolvedPeerName,
+          },
+          { fromNotifications: params.fromNotifications }
+        );
+        return;
+      }
+
+      // 2. Notification with explicit settings section (e.g. notifications test push)
+      if ((parsedView === 'settings' || parsedView === 'profile') && parsedSection) {
+        openSettingsSubscreen(parsedSection as SettingsSection);
+        return;
+      }
+      if (parsedView === 'notifications') {
+        openSettingsSubscreen('notifications');
+        return;
+      }
+
+      // 3. Job-linked notification -> open exact job details drawer
+      if (parsedJobId && parsedJobId !== 'direct') {
+        const matchedJob = mergedJobs.find((j) => j.id === parsedJobId);
+        if (parsedView === 'work' || parsedView === 'my_work') {
+          navigateTo('my_work', { workTab: parsedWorkTab, keepJobDrawer: true });
+        } else if (parsedView === 'explore') {
+          navigateTo('explore', { keepJobDrawer: true });
+        }
+        if (matchedJob) {
+          openJobDetails(matchedJob, { fromNotifications: params.fromNotifications });
+        } else {
+          setPendingDeepLinkJobId(parsedJobId);
+        }
+        return;
+      }
+
+      // 4. Generic target view navigation
+      if (parsedView === 'profile') {
+        openSettingsSubscreen('profile');
+      } else if (parsedView === 'verification' || parsedView === 'kyc') {
+        openSettingsSubscreen('verification');
+      } else if (parsedView === 'work' || parsedView === 'my_work') {
+        navigateTo('my_work', { workTab: parsedWorkTab });
+      } else if (
+        parsedView === 'explore' ||
+        parsedView === 'wallet' ||
+        parsedView === 'subscriptions' ||
+        parsedView === 'referrals' ||
+        parsedView === 'network' ||
+        parsedView === 'admin' ||
+        parsedView === 'settings'
+      ) {
+        navigateTo(parsedView as AppView, { section: 'menu' });
+      } else if (parsedView && VALID_VIEWS.includes(parsedView as AppView)) {
+        navigateTo(parsedView as AppView);
+      }
+    },
+    [uid, mergedPublicProfiles, mergedJobs, navigateTo, openJobDetails, openMessageDrawer, openSettingsSubscreen]
+  );
+
+  // Open exact chat drawer if app was launched from a closed-app push notification URL (?view=chat&peer=...)
+  const coldStartChatHandledRef = useRef(false);
+  useEffect(() => {
+    if (coldStartChatHandledRef.current || !uid || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const qView = params.get('view');
+    const qPeer = params.get('peer');
+    if (qView === 'chat' && qPeer && qPeer !== uid) {
+      coldStartChatHandledRef.current = true;
+      openNotificationTarget({
+        target: 'chat',
+        type: 'job_message',
+        jobId: params.get('job') || 'direct',
+        jobTitle: params.get('jobTitle') || undefined,
+        senderUid: qPeer,
+        senderName: params.get('peerName') || undefined,
+      });
+    }
+  }, [uid, openNotificationTarget]);
+
   // Live SSE Event Stream for instant foreground notifications & direct employer-worker messages
   useEffect(() => {
     if (!uid) {
@@ -2986,7 +3571,39 @@ export default function App() {
         if (allowSound) {
           playNotificationChime();
         }
-        showToast(`${payload.title}: ${payload.body}`);
+        const openIt = () =>
+          openNotificationTarget({
+            target: payload.targetView,
+            type: payload.type || (payload.category === 'messages' ? 'job_message' : undefined),
+            jobId: payload.jobId,
+            jobTitle: payload.jobTitle,
+            senderUid: payload.senderUid,
+            senderName: payload.senderName,
+            title: payload.title,
+            url: payload.url,
+          });
+        showToast(`${payload.title}: ${payload.body}`, {
+          label:
+            payload.type === 'job_message' || payload.category === 'messages'
+              ? 'Open Chat'
+              : 'View',
+          onClick: openIt,
+        });
+        if (typeof document !== 'undefined' && document.hidden) {
+          void showClickableBrowserNotification({
+            title: payload.title,
+            body: payload.body,
+            type: payload.type || (payload.category === 'messages' ? 'job_message' : 'system'),
+            jobId: payload.jobId,
+            jobTitle: payload.jobTitle,
+            senderUid: payload.senderUid,
+            senderName: payload.senderName,
+            targetView: payload.targetView,
+            url: payload.url,
+            urgent: payload.urgent,
+            onClick: openIt,
+          });
+        }
         if (isAnyFormActive()) {
           deferredSyncPendingRef.current = true;
         } else {
@@ -3005,19 +3622,57 @@ export default function App() {
           ) {
             playNotificationChime();
           }
-          showToast(`Message from ${msg.senderName}: ${msg.text}`);
+          const openChat = () => {
+            openMessageDrawer({
+              jobId: msg.jobId || 'direct',
+              jobTitle: msg.jobTitle || 'Direct Chat',
+              recipientUid: msg.senderUid,
+              recipientName: msg.senderName || 'Member',
+            });
+          };
+          showToast(`Message from ${msg.senderName}: ${msg.text}`, {
+            label: 'Reply',
+            onClick: openChat,
+          });
+          if (typeof document !== 'undefined' && document.hidden) {
+            void showClickableBrowserNotification({
+              title: `${msg.senderName} · ${msg.jobTitle || 'Direct Chat'}`,
+              body: msg.text,
+              type: 'job_message',
+              jobId: msg.jobId || 'direct',
+              jobTitle: msg.jobTitle || 'Direct Chat',
+              senderUid: msg.senderUid,
+              senderName: msg.senderName,
+              targetView: 'chat',
+              urgent: true,
+              onClick: openChat,
+            });
+          }
         }
       },
     });
     return disconnect;
-  }, [uid, refreshAllData, showToast, isAnyFormActive]);
+  }, [uid, refreshAllData, showToast, isAnyFormActive, openNotificationTarget, openMessageDrawer]);
 
   // Listen for Service Worker deep-link route commands when user taps a mobile push notification
   useEffect(() => {
     if (typeof navigator === 'undefined' || !navigator.serviceWorker) return;
     const sw = navigator.serviceWorker;
     const handleSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; url?: string } | undefined;
+      const data = event.data as
+        | {
+            type?: string;
+            url?: string;
+            jobId?: string;
+            jobTitle?: string;
+            category?: string;
+            notifType?: string;
+            senderUid?: string;
+            senderName?: string;
+            targetView?: string;
+            title?: string;
+          }
+        | undefined;
       if (!data) return;
       if (data.type === 'PUSH_RECEIVED') {
         if (isAnyFormActive()) {
@@ -3027,60 +3682,40 @@ export default function App() {
         }
         return;
       }
-      if (data.type === 'NAVIGATE_FROM_NOTIFICATION' && typeof data.url === 'string') {
-        try {
-          const parsed = new URL(data.url, window.location.origin);
-          const qJob = parsed.searchParams.get('job');
-          const qView = parsed.searchParams.get('view') as AppView | null;
-          const qSection = parsed.searchParams.get('section') as SettingsSection | null;
-          const qWorkTab = parsed.searchParams.get('workTab') as 'hiring' | 'shifts' | null;
-
-          if (qView === 'settings' && qSection) {
-            openSettingsSubscreen(qSection);
-          } else if (qView && VALID_VIEWS.includes(qView)) {
-            navigateTo(qView, { workTab: qWorkTab || undefined });
-          }
-          if (qJob) {
-            const matched = mergedJobs.find((j) => j.id === qJob);
-            if (matched) openJobDetails(matched);
-          }
-        } catch {
-          // Ignore malformed relative route
-        }
+      if (data.type === 'NAVIGATE_FROM_NOTIFICATION') {
+        openNotificationTarget({
+          target: data.targetView,
+          type: data.notifType || (data.category === 'messages' ? 'job_message' : undefined),
+          jobId: data.jobId,
+          jobTitle: data.jobTitle,
+          senderUid: data.senderUid,
+          senderName: data.senderName,
+          title: data.title,
+          url: data.url,
+        });
       }
     };
     sw.addEventListener('message', handleSwMessage);
     return () => {
       sw.removeEventListener('message', handleSwMessage);
     };
-  }, [mergedJobs, navigateTo, openJobDetails, openSettingsSubscreen, refreshAllData]);
+  }, [openNotificationTarget, refreshAllData, isAnyFormActive]);
 
-  const handleNotificationNavigate = (target: string, jobId?: string) => {
-    if (jobId) {
-      const matchedJob = mergedJobs.find((j) => j.id === jobId);
-      if (matchedJob && target === 'explore') {
-        navigateTo('explore', { keepJobDrawer: true });
-        openJobDetails(matchedJob);
-        return;
-      }
-    }
-    if (target === 'profile') {
-      openSettingsSubscreen('profile');
-    } else if (target === 'verification') {
-      openSettingsSubscreen('verification');
-    } else if (target === 'work' || target === 'my_work') {
-      navigateTo('my_work');
-    } else if (
-      target === 'explore' ||
-      target === 'wallet' ||
-      target === 'subscriptions' ||
-      target === 'referrals' ||
-      target === 'network' ||
-      target === 'admin' ||
-      target === 'settings'
-    ) {
-      navigateTo(target, { section: 'menu' });
-    }
+  const handleNotificationNavigate = (
+    target: string,
+    jobId?: string,
+    notif?: AppNotification
+  ) => {
+    openNotificationTarget({
+      target: notif?.targetView || target,
+      type: notif?.type,
+      jobId: notif?.jobId || jobId,
+      jobTitle: notif?.jobTitle,
+      senderUid: notif?.senderUid,
+      senderName: notif?.senderName,
+      title: notif?.title,
+      fromNotifications: true,
+    });
   };
 
   const unreadNotifCount = notifications.filter((n) => !n.read).length;
@@ -3093,46 +3728,108 @@ export default function App() {
   // Firebase Real-Time Notifications Subscription
   useEffect(() => {
     if (!uid) return;
+    let initialized = false;
+    const seenAlertIds = new Set<string>();
     const unsub = subscribeToUserNotifications(uid, (list) => {
       if (list && list.length > 0) {
+        const normalizedIncoming: AppNotification[] = [];
+        for (const rawItem of list) {
+          const item = rawItem as Record<string, any>;
+          const id = String(item.id || '');
+          if (!id) continue;
+          const rawCreated = item.createdAt as { toDate?: () => Date } | string | undefined;
+          const createdAtIso =
+            rawCreated && typeof rawCreated === 'object' && typeof rawCreated.toDate === 'function'
+              ? rawCreated.toDate().toISOString()
+              : typeof rawCreated === 'string'
+                ? rawCreated
+                : new Date().toISOString();
+          const rawType = String(item.type || 'system');
+          const normalizedType = (rawType === 'message' ? 'job_message' : rawType) as AppNotification['type'];
+          normalizedIncoming.push({
+            id,
+            recipientUid: String(item.userId || uid),
+            senderUid: String(item.senderUid || 'system'),
+            senderName: typeof item.senderName === 'string' && item.senderName ? item.senderName : undefined,
+            title: String(item.title || 'Notification'),
+            message: String(item.message || ''),
+            type: normalizedType,
+            read: Boolean(item.read),
+            jobId: typeof item.jobId === 'string' && item.jobId ? item.jobId : undefined,
+            jobTitle: typeof item.jobTitle === 'string' && item.jobTitle ? item.jobTitle : undefined,
+            targetView:
+              typeof item.targetView === 'string' && item.targetView ? item.targetView : undefined,
+            createdAt: createdAtIso,
+            pinned: Boolean(item.pinned),
+            saved: Boolean(item.saved),
+          });
+        }
+
+        if (!initialized) {
+          for (const n of normalizedIncoming) seenAlertIds.add(n.id);
+          initialized = true;
+        } else {
+          for (const n of normalizedIncoming) {
+            if (seenAlertIds.has(n.id)) continue;
+            seenAlertIds.add(n.id);
+            if (!n.read && n.senderUid !== uid) {
+              const inQuiet = isCurrentlyInQuietHours(notifPrefsRef.current);
+              if (notifSoundRef.current && !inQuiet) {
+                playNotificationChime();
+              }
+              const openIt = () => {
+                void markFirebaseNotificationRead(n.id);
+                openNotificationTarget({
+                  target: n.targetView,
+                  type: n.type,
+                  jobId: n.jobId,
+                  jobTitle: n.jobTitle,
+                  senderUid: n.senderUid,
+                  senderName: n.senderName,
+                  title: n.title,
+                });
+              };
+              showToast(`${n.title}: ${n.message.slice(0, 90)}`, {
+                label: n.type === 'job_message' ? 'Open Chat' : 'View',
+                onClick: openIt,
+              });
+              if (typeof document !== 'undefined' && document.hidden) {
+                void showClickableBrowserNotification({
+                  title: n.title,
+                  body: n.message,
+                  type: n.type,
+                  jobId: n.jobId,
+                  jobTitle: n.jobTitle,
+                  senderUid: n.senderUid,
+                  senderName: n.senderName,
+                  targetView: n.targetView,
+                  onClick: openIt,
+                });
+              }
+            }
+          }
+        }
+
         setNotifications((prev) => {
           const seen = new Set(prev.map((n) => n.id));
           const merged = [...prev];
           let added = false;
-          for (const rawItem of list) {
-            const item = rawItem as Record<string, any>;
-            const id = String(item.id || '');
-            if (!id || seen.has(id)) continue;
-            seen.add(id);
-            const rawCreated = item.createdAt as { toDate?: () => Date } | string | undefined;
-            const createdAtIso =
-              rawCreated && typeof rawCreated === 'object' && typeof rawCreated.toDate === 'function'
-                ? rawCreated.toDate().toISOString()
-                : typeof rawCreated === 'string'
-                  ? rawCreated
-                  : new Date().toISOString();
-            merged.unshift({
-              id,
-              recipientUid: String(item.userId || uid),
-              senderUid: String(item.senderUid || 'system'),
-              title: String(item.title || 'Notification'),
-              message: String(item.message || ''),
-              type: (item.type as AppNotification['type']) || 'system',
-              read: Boolean(item.read),
-              createdAt: createdAtIso,
-              pinned: Boolean(item.pinned),
-              saved: Boolean(item.saved),
-            });
+          for (const incoming of normalizedIncoming) {
+            if (seen.has(incoming.id)) continue;
+            seen.add(incoming.id);
+            merged.unshift(incoming);
             added = true;
           }
           return added ? merged : prev;
         });
+      } else {
+        initialized = true;
       }
     });
     return () => {
       unsub();
     };
-  }, [uid, firebaseRuntimeReady]);
+  }, [uid, firebaseRuntimeReady, openNotificationTarget, showToast]);
 
   const activeMessageRecipientRef = useRef<string | null>(null);
   activeMessageRecipientRef.current = activeMessageTarget?.recipientUid || null;
@@ -3147,32 +3844,43 @@ export default function App() {
     const seenIds = new Set<string>();
     const unsub = subscribeToAllUserChatMessages((list) => {
       const normalized: JobDirectMessage[] = list
-        .map((m) => {
-          const rawCreated = m.createdAt as { toDate?: () => Date } | string | number | undefined;
-          const createdAtIso =
-            rawCreated && typeof rawCreated === 'object' && typeof rawCreated.toDate === 'function'
-              ? rawCreated.toDate().toISOString()
-              : typeof rawCreated === 'number'
-                ? new Date(rawCreated).toISOString()
-                : typeof rawCreated === 'string'
-                  ? rawCreated
-                  : new Date().toISOString();
-          return {
-            id: String(m.id || ''),
-            jobId: String(m.jobId || 'direct'),
-            jobTitle: String(m.jobTitle || 'Direct Chat'),
-            senderUid: String(m.senderUid || ''),
-            senderName: String(m.senderName || 'Member'),
-            recipientUid: String(m.recipientUid || ''),
-            recipientName: String(m.recipientName || 'Member'),
-            text: String(m.text || ''),
-            read: Boolean(m.read),
-            createdAt: createdAtIso,
-          };
-        })
+        .map((m) => ({
+          id: String(m.id || ''),
+          jobId: String(m.jobId || 'direct'),
+          jobTitle: String(m.jobTitle || 'Direct Chat'),
+          senderUid: String(m.senderUid || ''),
+          senderName: String(m.senderName || 'Member'),
+          recipientUid: String(m.recipientUid || ''),
+          recipientName: String(m.recipientName || 'Member'),
+          text: String(m.text || ''),
+          read: Boolean(m.read),
+          deliveredAt: toIsoTimestamp(m.deliveredAt),
+          readAt: toIsoTimestamp(m.readAt),
+          editedAt: toIsoTimestamp(m.editedAt),
+          editCount: typeof m.editCount === 'number' && m.editCount > 0 ? m.editCount : undefined,
+          replyToId: typeof m.replyToId === 'string' && m.replyToId ? m.replyToId : undefined,
+          replyToText:
+            typeof m.replyToText === 'string' && m.replyToText ? m.replyToText : undefined,
+          replyToSenderUid:
+            typeof m.replyToSenderUid === 'string' && m.replyToSenderUid
+              ? m.replyToSenderUid
+              : undefined,
+          replyToSenderName:
+            typeof m.replyToSenderName === 'string' && m.replyToSenderName
+              ? m.replyToSenderName
+              : undefined,
+          createdAt: toIsoTimestamp(m.createdAt) || new Date().toISOString(),
+        }))
         .filter((m) => Boolean(m.id));
 
       setIncomingJobMessages(normalized);
+
+      // Automatically acknowledge delivery for any message arriving at this signed-in device
+      for (const msg of normalized) {
+        if (msg.recipientUid === uid && !msg.deliveredAt && !msg.read) {
+          void markFirebaseChatMessageDelivered(msg.id);
+        }
+      }
 
       if (!initialized) {
         for (const msg of normalized) seenIds.add(msg.id);
@@ -3188,14 +3896,46 @@ export default function App() {
           !msg.read &&
           activeMessageRecipientRef.current !== msg.senderUid
         ) {
-          showToast(`New message from ${msg.senderName}: ${msg.text.slice(0, 60)}`);
+          const inQuiet = isCurrentlyInQuietHours(notifPrefsRef.current);
+          if (
+            notifSoundRef.current &&
+            (!inQuiet || notifPrefsRef.current.allowUrgentInQuietHours)
+          ) {
+            playNotificationChime();
+          }
+          const openChat = () => {
+            openMessageDrawer({
+              jobId: msg.jobId || 'direct',
+              jobTitle: msg.jobTitle || 'Direct Chat',
+              recipientUid: msg.senderUid,
+              recipientName: msg.senderName || 'Member',
+            });
+          };
+          showToast(`New message from ${msg.senderName}: ${msg.text.slice(0, 75)}`, {
+            label: 'Open Chat',
+            onClick: openChat,
+          });
+          if (typeof document !== 'undefined' && document.hidden) {
+            void showClickableBrowserNotification({
+              title: `${msg.senderName} · ${msg.jobTitle || 'Direct Chat'}`,
+              body: msg.text,
+              type: 'job_message',
+              jobId: msg.jobId || 'direct',
+              jobTitle: msg.jobTitle || 'Direct Chat',
+              senderUid: msg.senderUid,
+              senderName: msg.senderName,
+              targetView: 'chat',
+              urgent: true,
+              onClick: openChat,
+            });
+          }
         }
       }
     });
     return () => {
       unsub();
     };
-  }, [uid, firebaseRuntimeReady, showToast]);
+  }, [uid, firebaseRuntimeReady, showToast, openMessageDrawer]);
 
   // Real-time Firestore marketplace jobs subscription (structured metadata + Drive image URLs)
   useEffect(() => {
@@ -3211,15 +3951,89 @@ export default function App() {
     };
   }, [firebaseRuntimeReady]);
 
+  // Real-time Firestore directory profiles subscription (shows completed Google users live in Network)
+  useEffect(() => {
+    if (!isFirebaseConfigured()) {
+      setFirestorePublicProfiles([]);
+      return;
+    }
+    const unsubProfiles = subscribeToFirestorePublicProfiles((list) => {
+      setFirestorePublicProfiles(list);
+    });
+    return () => {
+      unsubProfiles();
+    };
+  }, [firebaseRuntimeReady, uid]);
+
+  // Real-time Firestore Applications, Reviews & Optional Wallet Payments
+  useEffect(() => {
+    if (!isFirebaseConfigured()) {
+      setFirestoreReviews([]);
+      setFirestoreApplications([]);
+      setFirestoreWalletPayments([]);
+      return;
+    }
+    const unsubReviews = subscribeToFirestoreReviews((list) => {
+      setFirestoreReviews(list);
+    });
+    let unsubApps: (() => void) | null = null;
+    let unsubWPay: (() => void) | null = null;
+    if (uid) {
+      unsubApps = subscribeToFirestoreApplications(uid, isAdmin, (list) => {
+        setFirestoreApplications(list);
+      });
+      unsubWPay = subscribeToFirestoreWalletPayments(uid, isAdmin, (list) => {
+        setFirestoreWalletPayments(list);
+      });
+    } else {
+      setFirestoreApplications([]);
+      setFirestoreWalletPayments([]);
+    }
+    return () => {
+      unsubReviews();
+      unsubApps?.();
+      unsubWPay?.();
+    };
+  }, [firebaseRuntimeReady, uid, isAdmin]);
+
   // Firebase Auth — Restore & keep Google Sign-In session persisted until explicit logout
   useEffect(() => {
     if (!isFirebaseConfigured()) return;
     let active = true;
+
+    void completeGoogleRedirectSignIn().then((res) => {
+      if (!active) return;
+      if (res.errorCode === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        showToast(
+          `Add "${host}" to Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+      } else if (res.errorCode === 'auth/operation-not-allowed') {
+        showToast(
+          'Enable Google Sign-In in Firebase Console → Authentication → Sign-in method.'
+        );
+      }
+    });
+
+    let cleanupTimer: number | null = null;
+    const clearCleanupTimer = () => {
+      if (cleanupTimer !== null) {
+        window.clearTimeout(cleanupTimer);
+        cleanupTimer = null;
+      }
+    };
+
     const unsubAuth = subscribeFirebaseAuthState((fbUser) => {
       if (!active) return;
+      clearCleanupTimer();
       if (fbUser) {
-        // Trigger 4-day retention cleanup for old chats & notifications
-        void cleanupExpiredFirebaseRecords(fbUser.uid);
+        const expectedUid = fbUser.uid;
+        // Defer 4-day retention cleanup slightly so it never competes with login/profile sync
+        cleanupTimer = window.setTimeout(() => {
+          cleanupTimer = null;
+          if (!active || getCurrentFirebaseUser()?.uid !== expectedUid) return;
+          void cleanupExpiredFirebaseRecords(expectedUid);
+        }, 3000);
         const cached = readFirebaseSessionCache();
         const email = (fbUser.email || cached?.user?.email || '').trim().toLowerCase();
         const isPrime = isPrimeAdminEmail(email);
@@ -3245,7 +4059,7 @@ export default function App() {
         if (!introManualReplay) setIntroOpen(false);
 
         void fetchUserFromFirestore(fbUser.uid).then((existing) => {
-          if (!active) return;
+          if (!active || getCurrentFirebaseUser()?.uid !== expectedUid) return;
           const latestCached = readFirebaseSessionCache();
           const mergedPub =
             existing.publicProfile ||
@@ -3283,6 +4097,7 @@ export default function App() {
     });
     return () => {
       active = false;
+      clearCleanupTimer();
       unsubAuth();
     };
   }, [firebaseRuntimeReady, introManualReplay]);
@@ -3365,7 +4180,7 @@ export default function App() {
           nonce: Date.now(),
         });
       }
-      if (target.view === 'settings') {
+      if (target.view === 'settings' || target.view === 'profile') {
         if (target.controllerTab) {
           setRequestedControllerTab({ tab: target.controllerTab, nonce: Date.now() });
         }
@@ -3411,6 +4226,53 @@ export default function App() {
       return true;
     },
     [uid, myPublicProfile, myPrivateUser, commerceConfig]
+  );
+
+  // Just-In-Time KYC Verification Gate: prompts ONLY when worker applies or employer posts a job
+  const requireKycForAction = useCallback(
+    (action: 'post_job' | 'apply_job'): boolean => {
+      if (!uid || isAdmin) return true;
+
+      if (action === 'post_job') {
+        const postCheck = checkEmployerJobPostAadhaar(myPublicProfile, myPrivateUser);
+        if (postCheck.allowed) return true;
+        setAppDialog({
+          tone: postCheck.status === 'pending' ? 'info' : 'confirm',
+          title: postCheck.title,
+          description: postCheck.description,
+          confirmLabel: postCheck.ctaLabel,
+          cancelLabel: 'Later',
+          onConfirm: () => openSettingsSubscreen('verification'),
+        });
+        return false;
+      }
+
+      if (hasVerifiedAadhaarKyc(myPublicProfile, myPrivateUser)) return true;
+
+      const status =
+        myPrivateUser?.verificationStatus || myPublicProfile?.verificationStatus || 'unverified';
+      const isPending = status === 'pending';
+      const isRejected = status === 'rejected';
+
+      setAppDialog({
+        tone: isPending ? 'info' : 'confirm',
+        title: isPending
+          ? 'KYC Verification Pending Approval'
+          : isRejected
+          ? 'KYC Re-Verification Required'
+          : 'KYC Verification Required',
+        description: isPending
+          ? 'Your KYC documents are saved in Google Drive and waiting for Admin approval. Once verified, you can apply for a job.'
+          : isRejected
+          ? `Your previous KYC was rejected${myPrivateUser?.verificationNote ? `: "${myPrivateUser.verificationNote}"` : ''}. Please resubmit clear ID details to apply for a job.`
+          : 'To keep Work Workers safe and trusted, please complete quick Aadhaar KYC verification before you apply for a job. You can still browse all jobs freely!',
+        confirmLabel: isPending ? 'View KYC Status' : 'Complete KYC Now',
+        cancelLabel: 'Later',
+        onConfirm: () => openSettingsSubscreen('verification'),
+      });
+      return false;
+    },
+    [uid, isAdmin, myPublicProfile, myPrivateUser, openSettingsSubscreen]
   );
 
   const currentNetworkIdentity =
@@ -3479,6 +4341,7 @@ export default function App() {
           ? [{ key: 'subscriptions' as AppView, label: 'Pro Plans', icon: <Crown className="w-4 h-4" /> }]
           : []),
         { key: 'network', label: personaSidebarSpec.network, icon: <Users className="w-4 h-4" /> },
+        { key: 'profile', label: 'Profile', icon: <UserCircle className="w-4 h-4" /> },
         { key: 'settings', label: t.navSettings, icon: <Settings className="w-4 h-4" /> },
       ];
 
@@ -3566,12 +4429,12 @@ export default function App() {
 
   const handleAppDefaultsSaved = useCallback(
     (nextPublicConfig: Record<string, string>, savedDefaults: AppAppearanceDefaults) => {
-      setPublicConfig(nextPublicConfig);
+      setPublicConfig((prev) => ({ ...prev, ...nextPublicConfig }));
       saveLocalAppDefaults(savedDefaults);
       setLocalAppDefaultsCache(savedDefaults);
-      void refreshAllData({ silent: true, force: true });
+      setFirebaseAppDefaults(savedDefaults);
     },
-    [refreshAllData]
+    []
   );
 
   const handleApplyDefaultsToMyView = useCallback(
@@ -3786,6 +4649,8 @@ export default function App() {
       payoutReference?: string
     ) => {
       // Optimistically update local lists so Admin can act on next request immediately
+      let prevAdminReq: PaymentVerificationRequest | null = null;
+      let prevUserReq: PaymentVerificationRequest | null = null;
       const reviewedAt = new Date().toISOString();
       const applyLocal = (list: PaymentVerificationRequest[]) =>
         list.map((r) =>
@@ -3802,17 +4667,36 @@ export default function App() {
               }
             : r
         );
-      setAdminPaymentRequests(applyLocal);
-      setPaymentRequests(applyLocal);
-
-      const res = await adminReviewPaymentRequest({
-        requestId,
-        decision,
-        adminNote,
-        payoutReference,
-        reviewerEmail: user?.email || undefined,
-        commerceConfig,
+      setAdminPaymentRequests((prev) => {
+        prevAdminReq = prev.find((r) => r.id === requestId) || null;
+        return applyLocal(prev);
       });
+      setPaymentRequests((prev) => {
+        prevUserReq = prev.find((r) => r.id === requestId) || null;
+        return applyLocal(prev);
+      });
+
+      let res: Awaited<ReturnType<typeof adminReviewPaymentRequest>>;
+      try {
+        res = await adminReviewPaymentRequest({
+          requestId,
+          decision,
+          adminNote,
+          payoutReference,
+          reviewerEmail: user?.email || undefined,
+          commerceConfig,
+        });
+      } catch (err) {
+        if (prevAdminReq) {
+          const restore = prevAdminReq;
+          setAdminPaymentRequests((prev) => prev.map((r) => (r.id === requestId ? restore : r)));
+        }
+        if (prevUserReq) {
+          const restore = prevUserReq;
+          setPaymentRequests((prev) => prev.map((r) => (r.id === requestId ? restore : r)));
+        }
+        throw err;
+      }
       if (uid && res.request?.uid) {
         const isWithdrawal = res.request.purpose === 'withdrawal_request';
         void dispatchServerPush({
@@ -3907,14 +4791,27 @@ export default function App() {
 
   const handleMarkCommissionPaid = useCallback(
     async (commissionId: string, payoutReference: string) => {
-      setAdminReferralCommissions((prev) =>
-        prev.map((c) =>
+      let prevComm: ReferralCommissionRecord | null = null;
+      setAdminReferralCommissions((prev) => {
+        prevComm = prev.find((c) => c.id === commissionId) || null;
+        return prev.map((c) =>
           c.id === commissionId
             ? { ...c, status: 'paid', payoutReference, paidAt: new Date().toISOString() }
             : c
-        )
-      );
-      const comm = await adminMarkCommissionUpiTransferred({ commissionId, payoutReference });
+        );
+      });
+      let comm: Awaited<ReturnType<typeof adminMarkCommissionUpiTransferred>>;
+      try {
+        comm = await adminMarkCommissionUpiTransferred({ commissionId, payoutReference });
+      } catch (err) {
+        if (prevComm) {
+          const restore = prevComm;
+          setAdminReferralCommissions((prev) =>
+            prev.map((c) => (c.id === commissionId ? restore : c))
+          );
+        }
+        throw err;
+      }
       if (uid && comm?.referrerUid) {
         void dispatchServerPush({
           callerUid: uid,
@@ -3930,6 +4827,194 @@ export default function App() {
       showToast('Referral commission marked as transferred to member UPI.');
     },
     [uid, refreshAllData, showToast]
+  );
+
+  const handlePaySubscriptionWithWallet = useCallback(
+    async (payload: {
+      plan: SubscriptionPlan;
+      originalAmount: number;
+      discountAmount: number;
+      finalAmount: number;
+      couponCodeUsed?: string;
+      referralCodeUsed?: string;
+    }) => {
+      if (!uid) {
+        openAuthModal({ initialTab: 'signin' });
+        return;
+      }
+      const amt = Math.max(0, Math.round(Number(payload.finalAmount) * 100) / 100);
+      if (walletMetrics.availableBalance < amt) {
+        throw new Error('Insufficient wallet balance for this subscription plan.');
+      }
+      const refId = `WSUB-${Date.now().toString(36).toUpperCase()}`;
+      const nowIso = new Date().toISOString();
+      const payerName = getPublicDisplayName(myPublicProfile, user?.displayName || 'Member');
+      const durationDays = Math.max(1, Math.round(Number(payload.plan.durationDays) || 30));
+      const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
+
+      await recordFirestoreWalletPayment({
+        payerUid: uid,
+        payerName,
+        recipientUid: 'platform_subscription',
+        recipientName: 'Work Workers Subscription',
+        purpose: 'subscription',
+        amount: amt,
+        status: 'completed',
+        reference: refId,
+        planId: payload.plan.id,
+        planName: payload.plan.name,
+        note: `Paid ${formatINR(amt)} from Wallet${payload.couponCodeUsed ? ` (Coupon ${payload.couponCodeUsed})` : ''}`,
+      });
+
+      const txEntry: Transaction = {
+        id: `tx_wsub_${Date.now().toString(36)}`,
+        fromUid: uid,
+        toUid: 'platform_subscription',
+        participantIds: [uid],
+        type: 'subscription_payment',
+        method: 'wallet',
+        amount: amt,
+        status: 'completed',
+        reference: refId,
+        label: `${payload.plan.name} paid via Wallet (Firebase)`,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setMyTransactions((prev) => [txEntry, ...prev]);
+
+      const subPubPatch: Partial<PublicProfile> = {
+        subscriptionStatus: 'active',
+        subscriptionPlanId: payload.plan.id,
+        subscriptionPlanName: payload.plan.name,
+        subscriptionStartsAt: nowIso,
+        subscriptionExpiresAt: expiresAt,
+      };
+      setMyPublicProfile((prev) => (prev ? { ...prev, ...subPubPatch } : prev));
+      setPublicProfiles((prev) =>
+        prev.map((p) => (p.uid === uid ? { ...p, ...subPubPatch } : p))
+      );
+
+      await enqueueSyncTask({
+        kind: 'profile_update',
+        label: `Activate ${payload.plan.name} (Wallet)`,
+        uid,
+        payload: { uid, pub: subPubPatch, priv: {} },
+        attachments: [],
+        initialStatus: isOnline ? 'queued' : 'paused_offline',
+      });
+      if (isOnline) void processSyncQueueRef.current?.();
+      showToast(`${payload.plan.name} activated using Wallet (${formatINR(amt)})!`);
+    },
+    [uid, walletMetrics.availableBalance, myPublicProfile, user?.displayName, isOnline, showToast]
+  );
+
+  const handleDeleteUserKyc = useCallback(
+    async (targetUid: string) => {
+      let prevAdminUser: PrivateUser | null = null;
+      let prevPub: PublicProfile | null = null;
+      setAdminUsers((prev) => {
+        prevAdminUser = prev.find((u) => u.uid === targetUid) || null;
+        return prev.map((u) =>
+          u.uid === targetUid
+            ? {
+                ...u,
+                idType: 'none',
+                idLastFour: '',
+                aadhaarMasked: '',
+                aadhaarFrontFileId: '',
+                aadhaarFrontUrl: '',
+                aadhaarBackFileId: '',
+                aadhaarBackUrl: '',
+                verificationStatus: 'unverified',
+                aadhaarLocked: false,
+                verificationNote: 'KYC details & images cleared by Admin.',
+              }
+            : u
+        );
+      });
+      setPublicProfiles((prev) => {
+        prevPub = prev.find((p) => p.uid === targetUid) || null;
+        return prev.map((p) => (p.uid === targetUid ? { ...p, verificationStatus: 'unverified' } : p));
+      });
+      try {
+        await adminDeleteUserKyc(targetUid);
+      } catch (err) {
+        if (prevAdminUser) {
+          const restore = prevAdminUser;
+          setAdminUsers((prev) => prev.map((u) => (u.uid === targetUid ? restore : u)));
+        }
+        if (prevPub) {
+          const restore = prevPub;
+          setPublicProfiles((prev) => prev.map((p) => (p.uid === targetUid ? restore : p)));
+        }
+        throw err;
+      }
+      void refreshAllData({ silent: true, force: true });
+      showToast('Member KYC details & Drive images deleted.');
+    },
+    [refreshAllData, showToast]
+  );
+
+  const handleDeletePaymentRequest = useCallback(
+    async (requestId: string) => {
+      let prevAdminReq: PaymentVerificationRequest | null = null;
+      let prevUserReq: PaymentVerificationRequest | null = null;
+      setAdminPaymentRequests((prev) => {
+        prevAdminReq = prev.find((r) => r.id === requestId) || null;
+        return prev.filter((r) => r.id !== requestId);
+      });
+      setPaymentRequests((prev) => {
+        prevUserReq = prev.find((r) => r.id === requestId) || null;
+        return prev.filter((r) => r.id !== requestId);
+      });
+      try {
+        await adminDeletePaymentRequest(requestId);
+      } catch (err) {
+        if (prevAdminReq) {
+          const restore = prevAdminReq;
+          setAdminPaymentRequests((prev) => [restore, ...prev]);
+        }
+        if (prevUserReq) {
+          const restore = prevUserReq;
+          setPaymentRequests((prev) => [restore, ...prev]);
+        }
+        throw err;
+      }
+      void refreshAllData({ silent: true, force: true });
+      showToast('Payment request & Drive receipt deleted.');
+    },
+    [refreshAllData, showToast]
+  );
+
+  const handleDeleteReferralCommission = useCallback(
+    async (commissionId: string) => {
+      let prevAdminComm: ReferralCommissionRecord | null = null;
+      let prevUserComm: ReferralCommissionRecord | null = null;
+      setAdminReferralCommissions((prev) => {
+        prevAdminComm = prev.find((c) => c.id === commissionId) || null;
+        return prev.filter((c) => c.id !== commissionId);
+      });
+      setReferralCommissions((prev) => {
+        prevUserComm = prev.find((c) => c.id === commissionId) || null;
+        return prev.filter((c) => c.id !== commissionId);
+      });
+      try {
+        await adminDeleteReferralCommission(commissionId);
+      } catch (err) {
+        if (prevAdminComm) {
+          const restore = prevAdminComm;
+          setAdminReferralCommissions((prev) => [restore, ...prev]);
+        }
+        if (prevUserComm) {
+          const restore = prevUserComm;
+          setReferralCommissions((prev) => [restore, ...prev]);
+        }
+        throw err;
+      }
+      void refreshAllData({ silent: true, force: true });
+      showToast('Referral commission record deleted.');
+    },
+    [refreshAllData, showToast]
   );
 
   // Employer Pinned / Starred Priority Workers
@@ -4109,57 +5194,97 @@ export default function App() {
             }
           }
         }
-        if (appsScriptUrl && Array.isArray(pub.profilePhotos)) {
+        const hasAppsScriptSession = Boolean(appsScriptUrl && getSessionToken());
+        const fbUser = getCurrentFirebaseUser();
+        if (hasAppsScriptSession && Array.isArray(pub.profilePhotos)) {
           const nextGallery: ProfileGalleryPhoto[] = [];
           for (let i = 0; i < (pub.profilePhotos as ProfileGalleryPhoto[]).length; i += 1) {
             const photo = (pub.profilePhotos as ProfileGalleryPhoto[])[i];
             if (photo?.url && photo.url.startsWith('data:image/')) {
               const file = dataUrlToJpegFile(photo.url, `gallery_${photo.id || i}.jpg`);
               if (file) {
-                const uploaded = await uploadDriveFileViaScript({
-                  file,
-                  category: 'shop_photo',
-                  setAsAvatar: false,
-                });
-                setDriveFiles((prev) => [uploaded, ...prev]);
-                nextGallery.push({
-                  ...photo,
-                  driveFileId: uploaded.id,
-                  url: uploaded.thumbnailLink || getDriveImageSrc(uploaded.id),
-                });
-                continue;
+                try {
+                  const uploaded = await uploadDriveFileViaScript({
+                    file,
+                    category: 'shop_photo',
+                    setAsAvatar: false,
+                  });
+                  setDriveFiles((prev) => [uploaded, ...prev]);
+                  nextGallery.push({
+                    ...photo,
+                    driveFileId: uploaded.id,
+                    url: uploaded.thumbnailLink || getDriveImageSrc(uploaded.id),
+                  });
+                  continue;
+                } catch {
+                  // Non-fatal Drive gallery fallback
+                }
               }
             }
             nextGallery.push(photo);
           }
           pub.profilePhotos = nextGallery;
         }
-        if (appsScriptUrl && Array.isArray(pub.qualifications)) {
+        if (hasAppsScriptSession && Array.isArray(pub.qualifications)) {
           const nextQuals: QualificationRecord[] = [];
           for (let i = 0; i < (pub.qualifications as QualificationRecord[]).length; i += 1) {
             const q = (pub.qualifications as QualificationRecord[])[i];
             if (q?.marksheetUrl && q.marksheetUrl.startsWith('data:image/')) {
               const file = dataUrlToJpegFile(q.marksheetUrl, `marksheet_${q.id || i}.jpg`);
               if (file) {
-                const uploaded = await uploadDriveFileViaScript({
-                  file,
-                  category: 'work_proof',
-                  setAsAvatar: false,
-                });
-                setDriveFiles((prev) => [uploaded, ...prev]);
-                nextQuals.push({
-                  ...q,
-                  marksheetFileId: uploaded.id,
-                  marksheetUrl: uploaded.thumbnailLink || getDriveImageSrc(uploaded.id),
-                });
-                continue;
+                try {
+                  const uploaded = await uploadDriveFileViaScript({
+                    file,
+                    category: 'work_proof',
+                    setAsAvatar: false,
+                  });
+                  setDriveFiles((prev) => [uploaded, ...prev]);
+                  nextQuals.push({
+                    ...q,
+                    marksheetFileId: uploaded.id,
+                    marksheetUrl: uploaded.thumbnailLink || getDriveImageSrc(uploaded.id),
+                  });
+                  continue;
+                } catch {
+                  // Non-fatal Drive marksheet fallback
+                }
               }
             }
             nextQuals.push(q);
           }
           pub.qualifications = nextQuals;
         }
-        await updateUserProfile(taskUid, pub as never, priv as never);
+
+        let fbProfileSaved = false;
+        if (isFirebaseConfigured() && fbUser && fbUser.uid === taskUid) {
+          fbProfileSaved = await syncUserToFirestore({
+            uid: taskUid,
+            email: (priv.email as string) || myPrivateUser?.email || fbUser.email || '',
+            displayName: (pub.displayName as string) || myPublicProfile?.displayName || fbUser.displayName || 'Member',
+            photoURL: (pub.avatarUrl as string) || myPublicProfile?.avatarUrl || fbUser.photoURL || undefined,
+            publicProfile: {
+              ...(myPublicProfile || {}),
+              ...(pub as Partial<PublicProfile>),
+            },
+            privateUser: {
+              ...(myPrivateUser || {}),
+              ...(priv as Partial<PrivateUser>),
+            },
+          });
+        }
+
+        let scriptProfileSaved = false;
+        if (hasAppsScriptSession || !fbProfileSaved) {
+          try {
+            await updateUserProfile(taskUid, pub as never, priv as never);
+            scriptProfileSaved = true;
+          } catch (err) {
+            if (!fbProfileSaved) throw err;
+          }
+        }
+        if (!fbProfileSaved && !scriptProfileSaved) {
+          throw new Error('Could not save profile changes. Please try again.');
+        }
         return;
       }
 
@@ -4275,11 +5400,14 @@ export default function App() {
       }
 
       if (task.kind === 'job_post' || task.kind === 'job_update') {
+        const hasAppsScriptSession = Boolean(appsScriptUrl && getSessionToken());
+        const fbUser = getCurrentFirebaseUser();
+        const effectiveUid = fbUser?.uid || taskUid;
         const jobData = { ...((p.jobData as Record<string, unknown>) || {}) };
         const existingPhotos = Array.isArray(jobData.workPhotos)
           ? ([...jobData.workPhotos] as JobWorkPhoto[])
           : [];
-        if (appsScriptUrl && existingPhotos.length > 0) {
+        if (hasAppsScriptSession && existingPhotos.length > 0) {
           for (let i = 0; i < existingPhotos.length; i += 1) {
             const photo = existingPhotos[i];
             if (photo.driveFileId && !photo.url.startsWith('data:image/')) continue;
@@ -4297,36 +5425,70 @@ export default function App() {
             }
             const att = task.attachments.find((a) => a.key === `work_photo_${photo.id}`);
             if (!att) continue;
-            const uploaded = await uploadDriveFileViaScript({
-              file: attachmentToFile(att),
-              category: 'shop_photo',
-            });
-            setDriveFiles((prev) => [uploaded, ...prev]);
-            existingPhotos[i] = {
-              ...photo,
-              id: uploaded.id,
-              driveFileId: uploaded.id,
-              url: uploaded.thumbnailLink || getDriveImageSrc(uploaded.id),
-            };
+            try {
+              const uploaded = await uploadDriveFileViaScript({
+                file: attachmentToFile(att),
+                category: 'shop_photo',
+              });
+              setDriveFiles((prev) => [uploaded, ...prev]);
+              existingPhotos[i] = {
+                ...photo,
+                id: uploaded.id,
+                driveFileId: uploaded.id,
+                url: uploaded.thumbnailLink || getDriveImageSrc(uploaded.id),
+              };
+            } catch (uploadErr) {
+              console.warn('[Job Photo Drive Upload] Skipping non-fatal error:', uploadErr);
+            }
           }
           jobData.workPhotos = existingPhotos;
         }
         if (task.kind === 'job_post') {
-          const createdJobId = await createJobPosting({
-            ...jobData,
-            employerId: taskUid,
-            employerName: (p.employerName as string) || 'Employer',
-            employerVerified: Boolean(p.employerVerified),
-          } as Parameters<typeof createJobPosting>[0]);
-          void syncJobToFirestore(createdJobId, {
-            ...(jobData as Partial<Job>),
-            employerId: taskUid,
-            employerName: (p.employerName as string) || 'Employer',
-            employerVerified: Boolean(p.employerVerified),
-          });
+          let targetJobId =
+            typeof p.clientJobId === 'string' && p.clientJobId.trim()
+              ? p.clientJobId.trim()
+              : `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+          let scriptSaved = false;
+
+          if (hasAppsScriptSession) {
+            try {
+              const createdJobId = await createJobPosting({
+                ...jobData,
+                employerId: effectiveUid,
+                employerName: (p.employerName as string) || 'Employer',
+                employerVerified: Boolean(p.employerVerified),
+              } as Parameters<typeof createJobPosting>[0]);
+              if (createdJobId) targetJobId = createdJobId;
+              scriptSaved = true;
+            } catch (scriptErr) {
+              console.warn('[Apps Script Job Post] Fallback to Firestore:', scriptErr);
+            }
+          }
+
+          let fbSaved = false;
+          if (isFirebaseConfigured() && fbUser) {
+            fbSaved = await syncJobToFirestore(targetJobId, {
+              ...(jobData as Partial<Job>),
+              employerId: fbUser.uid,
+              employerName: (p.employerName as string) || 'Employer',
+              employerVerified: Boolean(p.employerVerified),
+            });
+          }
+
+          if (!fbSaved && !scriptSaved) {
+            // Final attempt via Apps Script / local store if Firebase wasn't active
+            const fallbackJobId = await createJobPosting({
+              ...jobData,
+              employerId: effectiveUid,
+              employerName: (p.employerName as string) || 'Employer',
+              employerVerified: Boolean(p.employerVerified),
+            } as Parameters<typeof createJobPosting>[0]);
+            if (fallbackJobId) targetJobId = fallbackJobId;
+          }
+
           void broadcastNearbyJobPush({
-            callerUid: taskUid,
-            jobId: createdJobId,
+            callerUid: effectiveUid,
+            jobId: targetJobId,
             title: String(jobData.title || ''),
             shopName: String(jobData.shopName || ''),
             wageLabel: formatJobWage({
@@ -4340,22 +5502,69 @@ export default function App() {
           });
         } else {
           const targetJobId = String(p.jobId || '');
-          await updateJobPosting(
-            targetJobId,
-            jobData as Parameters<typeof updateJobPosting>[1]
-          );
-          void syncJobToFirestore(targetJobId, {
-            ...(jobData as Partial<Job>),
-            employerId: taskUid,
-          });
+          let scriptSaved = false;
+          if (hasAppsScriptSession) {
+            try {
+              await updateJobPosting(
+                targetJobId,
+                jobData as Parameters<typeof updateJobPosting>[1]
+              );
+              scriptSaved = true;
+            } catch (scriptErr) {
+              console.warn('[Apps Script Job Update] Fallback to Firestore:', scriptErr);
+            }
+          }
+
+          let fbSaved = false;
+          if (isFirebaseConfigured() && fbUser) {
+            fbSaved = await syncJobToFirestore(targetJobId, {
+              ...(jobData as Partial<Job>),
+              employerId: fbUser.uid,
+            });
+          }
+
+          if (!fbSaved && !scriptSaved) {
+            await updateJobPosting(
+              targetJobId,
+              jobData as Parameters<typeof updateJobPosting>[1]
+            );
+          }
         }
         return;
       }
 
       if (task.kind === 'job_apply') {
         const applyParams = p as unknown as Parameters<typeof applyToJob>[0];
-        await applyToJob(applyParams);
+        // Save Job Applications in Firebase Firestore (not Apps Script)
+        const fbApp = await createFirestoreApplication({
+          jobId: applyParams.job?.id || '',
+          jobTitle: applyParams.job?.title || '',
+          employerId: applyParams.job?.employerId || '',
+          workerId: applyParams.workerId || taskUid,
+          workerName: applyParams.workerName || 'Worker',
+          workerVerified: Boolean(applyParams.workerVerified),
+          workerPhone: applyParams.workerPhone,
+          note: applyParams.note || '',
+          eta: applyParams.eta || '',
+          otpVerified: true,
+        });
+        if (!fbApp) {
+          // Graceful fallback only if Firebase isn't ready
+          await applyToJob(applyParams);
+        }
         if (applyParams.job?.employerId) {
+          void sendFirebaseNotification({
+            userId: applyParams.job.employerId,
+            senderUid: taskUid,
+            senderName: applyParams.workerName,
+            type: 'job_applied',
+            title: `New Applicant: ${applyParams.workerName}`,
+            message: `Applied for "${applyParams.job.title}" (ETA: ${applyParams.eta}). Tap to review & approve.`,
+            read: false,
+            jobId: applyParams.job.id,
+            jobTitle: applyParams.job.title,
+            targetView: 'my_work',
+          });
           void dispatchServerPush({
             callerUid: taskUid,
             recipientUid: applyParams.job.employerId,
@@ -4371,7 +5580,22 @@ export default function App() {
       }
 
       if (task.kind === 'review_submit') {
-        await submitReview(p as unknown as Parameters<typeof submitReview>[0]);
+        const revParams = p as unknown as Parameters<typeof submitReview>[0];
+        // Save Reviews in Firebase Firestore (not Apps Script)
+        const fbRev = await createFirestoreReview({
+          jobId: revParams.jobId,
+          jobTitle: revParams.jobTitle,
+          reviewerId: revParams.reviewerId || taskUid,
+          reviewerName: revParams.reviewerName || 'Member',
+          targetUid: revParams.targetUid,
+          targetName: revParams.targetName || 'Member',
+          rating: revParams.rating,
+          tags: revParams.tags || [],
+          comment: revParams.comment,
+        });
+        if (!fbRev) {
+          await submitReview(revParams);
+        }
         return;
       }
 
@@ -4397,7 +5621,7 @@ export default function App() {
         }
       }
     },
-    [appsScriptUrl]
+    [appsScriptUrl, myPublicProfile, myPrivateUser]
   );
 
   const processSyncQueue = useCallback(
@@ -4623,18 +5847,27 @@ export default function App() {
     });
   }, [refreshAllData, handleRefreshStorageStats, showToast]);
 
-  const canGoBack = navHistory.length > 0 || activeView !== 'explore';
+  const canGoBack =
+    navHistory.length > 0 ||
+    activeView !== 'explore' ||
+    settingsSection !== 'menu' ||
+    Boolean(activeMessageTarget) ||
+    notifOpen ||
+    Boolean(selectedJob) ||
+    Boolean(profileHistoryTarget);
 
   const currentViewLabel =
     activeView === 'resume'
       ? 'Public Resume'
       : activeView === 'apply_job'
       ? 'Apply for Job'
+      : activeView === 'profile'
+      ? 'Profile'
       : sidebarItems.find((i) => i.key === activeView)?.label || t.navExplore;
   const subBreadcrumbLabel =
     activeView === 'admin' && adminConsoleTab !== 'overview'
       ? ADMIN_CONSOLE_TAB_LABELS[adminConsoleTab]
-      : activeView === 'settings' && settingsSection !== 'menu'
+      : (activeView === 'settings' || activeView === 'profile') && settingsSection !== 'menu'
       ? SETTINGS_SECTION_LABELS[settingsSection]
       : activeView === 'my_work'
       ? myWorkTab === 'shifts'
@@ -4950,10 +6183,10 @@ export default function App() {
                       id: 'ctl-profile',
                       label: 'My Admin Profile',
                       icon: <UserCircle className="w-4 h-4 shrink-0" />,
-                      active: activeView === 'settings' && settingsSection === 'profile',
+                      active: activeView === 'profile',
                       count: 0,
                       onClick: () =>
-                        handleAdminNavTarget({ view: 'settings', settingsSection: 'profile' }),
+                        handleAdminNavTarget({ view: 'profile', settingsSection: 'profile' }),
                     },
                     {
                       id: 'ctl-settings',
@@ -5080,6 +6313,9 @@ export default function App() {
                   initialTab: 'signup',
                   context: 'Continue with Google to post a new job or shift on Work Workers.',
                 });
+                return;
+              }
+              if (!requireKycForAction('post_job')) {
                 return;
               }
               if (!requireSubscriptionAccess('postJobs')) {
@@ -5562,8 +6798,8 @@ export default function App() {
                         onClick={() => {
                           if (activeView === 'admin') {
                             setAdminConsoleTab('overview');
-                          } else if (activeView === 'settings') {
-                            navigateTo('settings', { section: 'menu' });
+                          } else if (activeView === 'settings' || activeView === 'profile') {
+                            navigateTo(activeView, { section: 'menu' });
                           } else {
                             navigateTo(activeView);
                           }
@@ -5727,7 +6963,7 @@ export default function App() {
                 {user && (
                   <button
                     type="button"
-                    onClick={() => setNotifOpen(true)}
+                    onClick={openNotificationsDrawer}
                     className={`relative min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center ${
                       isGradientHeader
                         ? 'bg-white/15 hover:bg-white/25 text-white border border-white/25'
@@ -5762,6 +6998,7 @@ export default function App() {
               !profileOnboardingOpen &&
               !profileBannerDismissed &&
               activeView !== 'settings' &&
+              activeView !== 'profile' &&
               ((myPrivateUser?.phone || '').replace(/\D+/g, '').length < 10 ||
                 !(myPublicProfile?.city || '').trim()) && (
                 <div className="no-print bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-600 text-white px-4 sm:px-6 py-2.5 fade-in-up">
@@ -5844,6 +7081,9 @@ export default function App() {
                       });
                       return;
                     }
+                    if (!requireKycForAction('post_job')) {
+                      return;
+                    }
                     if (!requireSubscriptionAccess('postJobs')) {
                       return;
                     }
@@ -5885,9 +7125,9 @@ export default function App() {
                   activeTab={myWorkTab}
                   onTabChange={(nextTab) => navigateTo('my_work', { workTab: nextTab })}
                   jobs={mergedJobs}
-                  applications={applications}
+                  applications={mergedApplications}
                   transactions={myTransactions}
-                  reviews={reviews}
+                  reviews={mergedReviews}
                   profiles={publicProfiles}
                   availableBalance={walletMetrics.availableBalance}
                   offlineDrafts={offlineDrafts}
@@ -5904,6 +7144,9 @@ export default function App() {
                         initialTab: 'signup',
                         context: 'Continue with Google to publish a new job post.',
                       });
+                      return;
+                    }
+                    if (!requireKycForAction('post_job')) {
                       return;
                     }
                     if (!requireSubscriptionAccess('postJobs')) {
@@ -5991,6 +7234,7 @@ export default function App() {
                         // 3. Fast background persistence & push (rolls back cleanly if server rejects)
                         void (async () => {
                           try {
+                            await updateFirestoreApplicationStatus(app.id, 'accepted');
                             await confirmHireAndLockEscrow({
                               job,
                               applicationId: app.id,
@@ -6036,7 +7280,7 @@ export default function App() {
                       },
                     });
                   }}
-                  onOpenJobMessage={setActiveMessageTarget}
+                  onOpenJobMessage={(target) => openMessageDrawer(target)}
                   onCompleteRelease={async (job, app) => {
                     if (!uid || !job.assignedWorkerId) return;
                     setSettlementModal({ mode: 'confirm_completion', job, app });
@@ -6071,6 +7315,9 @@ export default function App() {
                   }}
                   onOpenRating={setRatingTarget}
                   onOpenPostFromDraft={(draft) => {
+                    if (!requireKycForAction('post_job')) {
+                      return;
+                    }
                     if (!requireSubscriptionAccess('postJobs')) {
                       return;
                     }
@@ -6145,8 +7392,15 @@ export default function App() {
                         setPublicJobs((list) => list.filter((j) => j.id !== job.id));
                         setEmployerJobs((list) => list.filter((j) => j.id !== job.id));
                         try {
-                          await deleteJobPosting(job.id);
-                          void deleteJobFromFirestore(job.id);
+                          const fbDeleted = await deleteJobFromFirestore(job.id);
+                          const hasScriptSession = Boolean(appsScriptUrl && getSessionToken());
+                          if (hasScriptSession || !fbDeleted) {
+                            try {
+                              await deleteJobPosting(job.id);
+                            } catch (err) {
+                              if (!fbDeleted) throw err;
+                            }
+                          }
                           void refreshAllData({ silent: true, force: true });
                           showToast(`Deleted "${job.title}".`);
                         } catch (err) {
@@ -6362,7 +7616,7 @@ export default function App() {
                   uid={uid}
                   isAdmin={isAdmin}
                   profile={myPublicProfile}
-                  publicProfiles={publicProfiles}
+                  publicProfiles={mergedPublicProfiles}
                   commerceConfig={commerceConfig}
                   referralCommissions={mergedReferralCommissions}
                   allAdminReferralCommissions={mergedAdminReferralCommissions}
@@ -6384,7 +7638,7 @@ export default function App() {
                   uid={uid}
                   profile={myPublicProfile}
                   privateUser={myPrivateUser}
-                  publicProfiles={publicProfiles}
+                  publicProfiles={mergedPublicProfiles}
                   commerceConfig={commerceConfig}
                   appShareUrl={effectiveAppShareUrl}
                   paymentRequests={paymentRequests}
@@ -6394,6 +7648,8 @@ export default function App() {
                   onOpenWallet={() => navigateTo('wallet')}
                   onOpenReferrals={() => navigateTo('referrals')}
                   onSubmitSubscriptionPayment={handleSubmitSubscriptionPayment}
+                  walletBalance={walletMetrics.availableBalance}
+                  onPaySubscriptionWithWallet={handlePaySubscriptionWithWallet}
                   onNotify={showToast}
                 />
               )}
@@ -6402,13 +7658,13 @@ export default function App() {
                 <PublicResumeView
                   profile={
                     (activeResumeUid
-                      ? publicProfiles.find((p) => p.uid === activeResumeUid) ||
+                      ? mergedPublicProfiles.find((p) => p.uid === activeResumeUid) ||
                         (myPublicProfile?.uid === activeResumeUid ? myPublicProfile : null)
                       : myPublicProfile) || null
                   }
                   jobs={mergedJobs}
-                  reviews={reviews}
-                  profiles={publicProfiles}
+                  reviews={mergedReviews}
+                  profiles={mergedPublicProfiles}
                   referralCommissions={
                     isAdmin ? mergedAdminReferralCommissions : mergedReferralCommissions
                   }
@@ -6429,7 +7685,7 @@ export default function App() {
                   : null;
                 const existingAppForApply =
                   applyTargetJob && uid
-                    ? applications.find(
+                    ? mergedApplications.find(
                         (a) => a.jobId === applyTargetJob.id && a.workerId === uid
                       ) || null
                     : null;
@@ -6458,8 +7714,44 @@ export default function App() {
                     onOpenMyWork={() => navigateTo('my_work', { workTab: 'shifts' })}
                     onOpenKyc={() => openSettingsSubscreen('verification')}
                     onOpenSubscriptions={() => navigateTo('subscriptions')}
+                    onSaveQualifications={async (nextQualifications) => {
+                      if (!uid) return;
+                      setMyPublicProfile((prev) =>
+                        prev ? { ...prev, qualifications: nextQualifications } : prev
+                      );
+                      setPublicProfiles((prev) =>
+                        prev.map((p) =>
+                          p.uid === uid ? { ...p, qualifications: nextQualifications } : p
+                        )
+                      );
+                      await enqueueSyncTask({
+                        kind: 'qualifications_save',
+                        label: 'Save Qualification Details',
+                        uid,
+                        payload: {
+                          pub: { qualifications: nextQualifications },
+                          priv: {},
+                        },
+                        attachments: [],
+                        initialStatus: isOnline ? 'queued' : 'paused_offline',
+                      });
+                      showToast(
+                        isOnline
+                          ? 'Qualification saved! You can now apply for this job.'
+                          : 'Qualification saved offline — will sync when online.'
+                      );
+                      if (isOnline) void processSyncQueueRef.current?.();
+                    }}
                     onApplyJob={async (job, note, eta, workerPhone) => {
                       if (!uid) return;
+                      const qualGate = evaluateQualificationGate(
+                        job,
+                        myPublicProfile?.qualifications,
+                        isAdmin
+                      );
+                      if (!qualGate.canApply) {
+                        throw new Error(qualGate.reason);
+                      }
                       const applicantName = getPublicDisplayName(
                         myPublicProfile,
                         user?.displayName || 'Worker'
@@ -6535,7 +7827,7 @@ export default function App() {
                     <NetworkView
                       currentUid={uid}
                       currentProfile={myPublicProfile}
-                      profiles={publicProfiles}
+                      profiles={mergedPublicProfiles}
                       connections={connections}
                       reviews={reviews}
                       jobs={mergedJobs}
@@ -6546,7 +7838,7 @@ export default function App() {
                       onOpenProfileHistory={openProfileHistory}
                       onOpenResume={openResumePage}
                       onOpenDirectMessage={(member) => {
-                        setActiveMessageTarget({
+                        openMessageDrawer({
                           jobId: 'direct',
                           jobTitle: 'Direct Network Chat',
                           recipientUid: member.uid,
@@ -6704,47 +7996,85 @@ export default function App() {
                   onNotify={showToast}
                   onReviewPaymentRequest={handleReviewPaymentRequest}
                   onMarkCommissionPaid={handleMarkCommissionPaid}
+                  onDeleteUserKyc={handleDeleteUserKyc}
+                  onDeletePaymentRequest={handleDeletePaymentRequest}
+                  onDeleteReferralCommission={handleDeleteReferralCommission}
+                  firestoreAppsCount={firestoreApplications.length}
+                  firestoreReviewsCount={firestoreReviews.length}
+                  firestoreWalletPaymentsCount={firestoreWalletPayments.length}
                   activeMapsKeyIndex={safeMapsKeyIndex}
                   onShiftMapsKey={handleShiftMapsKey}
                   onApproveVerification={async (targetUid) => {
                     if (!uid) return;
-                    setAdminUsers((prev) =>
-                      prev.map((u) =>
+                    let prevUser: PrivateUser | null = null;
+                    let prevPub: PublicProfile | null = null;
+                    setAdminUsers((prev) => {
+                      prevUser = prev.find((u) => u.uid === targetUid) || null;
+                      return prev.map((u) =>
                         u.uid === targetUid
                           ? { ...u, verificationStatus: 'verified', verificationNote: 'Verified by platform admin.', aadhaarLocked: true }
                           : u
-                      )
-                    );
-                    setPublicProfiles((prev) =>
-                      prev.map((p) => (p.uid === targetUid ? { ...p, verificationStatus: 'verified' } : p))
-                    );
-                    await adminUpdateVerification({
-                      adminUid: uid,
-                      targetUid,
-                      status: 'verified',
-                      note: 'Verified by platform admin.',
+                      );
                     });
+                    setPublicProfiles((prev) => {
+                      prevPub = prev.find((p) => p.uid === targetUid) || null;
+                      return prev.map((p) => (p.uid === targetUid ? { ...p, verificationStatus: 'verified' } : p));
+                    });
+                    try {
+                      await adminUpdateVerification({
+                        adminUid: uid,
+                        targetUid,
+                        status: 'verified',
+                        note: 'Verified by platform admin.',
+                      });
+                    } catch (err) {
+                      if (prevUser) {
+                        const restore = prevUser;
+                        setAdminUsers((prev) => prev.map((u) => (u.uid === targetUid ? restore : u)));
+                      }
+                      if (prevPub) {
+                        const restore = prevPub;
+                        setPublicProfiles((prev) => prev.map((p) => (p.uid === targetUid ? restore : p)));
+                      }
+                      throw err;
+                    }
                     void refreshAllData({ silent: true });
                     showToast('Member verified successfully.');
                   }}
                   onRejectVerification={async (targetUid, note) => {
                     if (!uid) return;
-                    setAdminUsers((prev) =>
-                      prev.map((u) =>
+                    let prevUser: PrivateUser | null = null;
+                    let prevPub: PublicProfile | null = null;
+                    setAdminUsers((prev) => {
+                      prevUser = prev.find((u) => u.uid === targetUid) || null;
+                      return prev.map((u) =>
                         u.uid === targetUid
                           ? { ...u, verificationStatus: 'rejected', verificationNote: note }
                           : u
-                      )
-                    );
-                    setPublicProfiles((prev) =>
-                      prev.map((p) => (p.uid === targetUid ? { ...p, verificationStatus: 'rejected' } : p))
-                    );
-                    await adminUpdateVerification({
-                      adminUid: uid,
-                      targetUid,
-                      status: 'rejected',
-                      note,
+                      );
                     });
+                    setPublicProfiles((prev) => {
+                      prevPub = prev.find((p) => p.uid === targetUid) || null;
+                      return prev.map((p) => (p.uid === targetUid ? { ...p, verificationStatus: 'rejected' } : p));
+                    });
+                    try {
+                      await adminUpdateVerification({
+                        adminUid: uid,
+                        targetUid,
+                        status: 'rejected',
+                        note,
+                      });
+                    } catch (err) {
+                      if (prevUser) {
+                        const restore = prevUser;
+                        setAdminUsers((prev) => prev.map((u) => (u.uid === targetUid ? restore : u)));
+                      }
+                      if (prevPub) {
+                        const restore = prevPub;
+                        setPublicProfiles((prev) => prev.map((p) => (p.uid === targetUid ? restore : p)));
+                      }
+                      throw err;
+                    }
                     void refreshAllData({ silent: true });
                     showToast('Verification rejected with feedback.');
                   }}
@@ -7031,9 +8361,59 @@ export default function App() {
                     }
                   }}
                   onModerateJob={async (jobId, action) => {
-                    await adminModerateJob({ jobId, action });
+                    const prevPubJob = publicJobs.find((j) => j.id === jobId) || null;
+                    const prevEmpJob = employerJobs.find((j) => j.id === jobId) || null;
+                    if (action === 'delete') {
+                      setPublicJobs((prev) => prev.filter((j) => j.id !== jobId));
+                      setEmployerJobs((prev) => prev.filter((j) => j.id !== jobId));
+                    } else {
+                      const nextStatus: Job['status'] = action === 'reopen' ? 'open' : 'paused';
+                      const nextPublic = action === 'reopen';
+                      setPublicJobs((prev) =>
+                        prev.map((j) =>
+                          j.id === jobId ? { ...j, status: nextStatus, isPublic: nextPublic } : j
+                        )
+                      );
+                      setEmployerJobs((prev) =>
+                        prev.map((j) =>
+                          j.id === jobId ? { ...j, status: nextStatus, isPublic: nextPublic } : j
+                        )
+                      );
+                    }
+                    try {
+                      await adminModerateJob({ jobId, action });
+                      if (action === 'delete') {
+                        await deleteJobFromFirestore(jobId);
+                      } else if (prevPubJob || prevEmpJob) {
+                        const baseJob = (prevPubJob || prevEmpJob)!;
+                        await syncJobToFirestore(jobId, {
+                          ...baseJob,
+                          status: action === 'reopen' ? 'open' : 'paused',
+                          isPublic: action === 'reopen',
+                        });
+                      }
+                    } catch (err) {
+                      if (action === 'delete') {
+                        if (prevPubJob) setPublicJobs((prev) => [prevPubJob, ...prev]);
+                        if (prevEmpJob) setEmployerJobs((prev) => [prevEmpJob, ...prev]);
+                      } else {
+                        if (prevPubJob) {
+                          setPublicJobs((prev) => prev.map((j) => (j.id === jobId ? prevPubJob : j)));
+                        }
+                        if (prevEmpJob) {
+                          setEmployerJobs((prev) => prev.map((j) => (j.id === jobId ? prevEmpJob : j)));
+                        }
+                      }
+                      throw err;
+                    }
                     void refreshAllData({ silent: true });
-                    showToast(`Job ${action}d.`);
+                    const label =
+                      action === 'delete'
+                        ? 'Job deleted permanently.'
+                        : action === 'reopen'
+                          ? 'Job reopened live on map.'
+                          : 'Job paused & hidden from Explore.';
+                    showToast(label);
                   }}
                   onResolveDispute={async (job, resolution) => {
                     if (!uid) return;
@@ -7044,10 +8424,13 @@ export default function App() {
                 />
               )}
 
-              {activeView === 'settings' && (
+              {(activeView === 'profile' || activeView === 'settings') && (
                 <SettingsView
+                  mode={activeView === 'profile' ? 'profile' : 'settings'}
                   activeSection={settingsSection}
-                  onSelectSection={(sec) => navigateTo('settings', { section: sec })}
+                  onSelectSection={(sec) =>
+                    navigateTo(activeView === 'profile' ? 'profile' : 'settings', { section: sec })
+                  }
                   uid={uid}
                   isAdmin={isAdmin}
                   isPrimeAdmin={isPrimeAdmin}
@@ -7057,7 +8440,7 @@ export default function App() {
                   publicProfile={myPublicProfile}
                   privateUser={myPrivateUser}
                   reviews={reviews}
-                  allPublicProfiles={publicProfiles}
+                  allPublicProfiles={mergedPublicProfiles}
                   referralCommissions={
                     isAdmin ? mergedAdminReferralCommissions : mergedReferralCommissions
                   }
@@ -7092,7 +8475,7 @@ export default function App() {
                   onRequestLocation={handleRequestLocation}
                   onSignOut={requestSignOutConfirm}
                   onNavigateView={(view) => navigateTo(view, { section: 'menu' })}
-                  onOpenNotifications={() => setNotifOpen(true)}
+                  onOpenNotifications={openNotificationsDrawer}
                   onOpenJob={openJobDetails}
                   onToggleSaveJob={handleToggleSaveJob}
                   onChangeWorkPrefs={handleChangeWorkPrefs}
@@ -7451,12 +8834,12 @@ export default function App() {
                   onTap: () => navigateTo('network', { section: 'menu' }),
                 },
                 {
-                  id: 'usr-settings',
-                  key: 'settings',
-                  label: 'Settings',
-                  icon: <Settings className="w-5 h-5" />,
-                  isActive: activeView === 'settings',
-                  onTap: () => navigateTo('settings', { section: 'menu' }),
+                  id: 'usr-profile',
+                  key: 'profile',
+                  label: 'Profile',
+                  icon: <UserCircle className="w-5 h-5" />,
+                  isActive: activeView === 'profile',
+                  onTap: () => navigateTo('profile', { section: 'menu' }),
                 },
               ];
           const isRaisedCenter =
@@ -7656,7 +9039,7 @@ export default function App() {
           controllerCoupon={commerceConfig.controllerCoupon}
           referralCommissionPercent={commerceConfig.referralCommissionPercent}
           instantReferralRules={instantReferralRules}
-          publicProfiles={publicProfiles}
+          publicProfiles={mergedPublicProfiles}
           onClose={() => {
             setAuthModalOpen(false);
             setAuthModalContext(null);
@@ -7694,10 +9077,16 @@ export default function App() {
             }
             void refreshAllData({ silent: true, force: true });
 
-            // Trigger 1: Non-blocking background Instant Signup Referral Settlement (Zero-approval 3-level split + notifications)
-            if (isNewAccount) {
-              clearPendingReferralCode();
-              setPendingReferralCode('');
+            // Always clear captured referral link code after auth so it never leaks to another login
+            const hadPendingRefLink = Boolean((pendingReferralCode || initialUrlReferralCode || '').trim());
+            clearPendingReferralCode();
+            setPendingReferralCode('');
+            if (!isNewAccount && hadPendingRefLink) {
+              showToast(
+                language === 'hi'
+                  ? 'रेफरल कोड सिर्फ नए अकाउंट के लिए होता है — आपका पुराना अकाउंट पहले जैसा ही रहेगा।'
+                  : 'Referral codes apply to new accounts only — your existing account stays unchanged.'
+              );
             }
             const usedRefCode = privateUser?.referredByCode || '';
             const linkedRefUid = publicProfile?.referredByUid || privateUser?.referredByUid || '';
@@ -7770,7 +9159,7 @@ export default function App() {
           privateUser={myPrivateUser}
           initialReferralCode={pendingReferralCode}
           instantReferralRules={instantReferralRules}
-          publicProfiles={publicProfiles}
+          publicProfiles={mergedPublicProfiles}
           pendingJobTitle={pendingApplyJob?.title || null}
           onSkip={() => {
             setProfileOnboardingOpen(false);
@@ -7782,9 +9171,32 @@ export default function App() {
             }
           }}
           onSaved={({ authUser: nextAuth, publicProfile: nextPub, privateUser: nextPriv }) => {
+            const enrichedPub: PublicProfile = {
+              ...nextPub,
+              email: (nextPub.email || nextPriv.email || nextAuth.email || '').trim().toLowerCase(),
+              isPublic: true,
+            };
             setUser(nextAuth);
-            setMyPublicProfile(nextPub);
+            setMyPublicProfile(enrichedPub);
             setMyPrivateUser(nextPriv);
+            setPublicProfiles((prev) => {
+              const idx = prev.findIndex((p) => p.uid === enrichedPub.uid);
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = { ...copy[idx], ...enrichedPub };
+                return copy;
+              }
+              return [enrichedPub, ...prev];
+            });
+            setFirestorePublicProfiles((prev) => {
+              const idx = prev.findIndex((p) => p.uid === enrichedPub.uid);
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = { ...copy[idx], ...enrichedPub };
+                return copy;
+              }
+              return [enrichedPub, ...prev];
+            });
             setProfileOnboardingOpen(false);
             setProfileBannerDismissed(true);
             clearPendingReferralCode();
@@ -7792,16 +9204,18 @@ export default function App() {
 
             void enqueueSyncTask({
               kind: 'profile_update',
-              label: `Save Profile (${nextPub.displayName})`,
+              label: `Save Profile (${enrichedPub.displayName})`,
               uid: nextAuth.uid,
               payload: {
                 uid: nextAuth.uid,
                 pub: {
-                  displayName: nextPub.displayName,
-                  businessName: nextPub.businessName,
-                  networkIdentity: nextPub.networkIdentity,
-                  city: nextPub.city,
-                  skills: nextPub.skills,
+                  displayName: enrichedPub.displayName,
+                  email: enrichedPub.email,
+                  businessName: enrichedPub.businessName,
+                  networkIdentity: enrichedPub.networkIdentity,
+                  city: enrichedPub.city,
+                  skills: enrichedPub.skills,
+                  isPublic: true,
                 },
                 priv: {
                   networkIdentity: nextPriv.networkIdentity,
@@ -7815,10 +9229,10 @@ export default function App() {
 
             if (nextPriv.referredByCode) {
               void processSignupInstantReferral({
-                referredProfile: nextPub,
+                referredProfile: enrichedPub,
                 referredPrivate: nextPriv,
                 referralCodeUsed: nextPriv.referredByCode,
-                profiles: [...publicProfiles, nextPub],
+                profiles: [...mergedPublicProfiles, enrichedPub],
                 privateUsers: [...adminUsers, nextPriv],
                 existingLedger: instantReferralTransfers,
                 rulesOverride: instantReferralRules,
@@ -7905,6 +9319,9 @@ export default function App() {
           hasMapsKey={Boolean(effectiveMapsApiKey) && !gmpQuotaExceeded}
           onSubmitJob={async (data) => {
             if (!uid) return;
+            if (!requireKycForAction('post_job')) {
+              return;
+            }
             const { stagedFiles, ...cleanJobData } = data;
             const attachments: QueuedBinaryAttachment[] = [];
             if (stagedFiles) {
@@ -7914,12 +9331,16 @@ export default function App() {
             }
             const employerName =
               myPublicProfile?.displayName || user?.displayName || 'Employer';
-            const employerVerified = myPublicProfile?.verificationStatus === 'verified';
+            const employerVerified = checkEmployerJobPostAadhaar(
+              myPublicProfile,
+              myPrivateUser
+            ).allowed;
             const nowIso = new Date().toISOString();
 
-            // Optimistically add new job to local lists immediately
+            // Use a permanent Firestore-safe ID so optimistic & synced job never duplicate
+            const generatedJobId = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
             const optimisticJob: Job = {
-              id: `temp_job_${Date.now().toString(36)}`,
+              id: generatedJobId,
               employerId: uid,
               employerName,
               shopName: cleanJobData.shopName,
@@ -7961,6 +9382,7 @@ export default function App() {
               label: `Publish Job: ${cleanJobData.title}`,
               uid,
               payload: {
+                clientJobId: generatedJobId,
                 jobData: cleanJobData,
                 employerName,
                 employerVerified,
@@ -8076,7 +9498,7 @@ export default function App() {
               : null
           }
           employerReviews={
-            selectedJob ? reviews.filter((r) => r.targetUid === selectedJob.employerId) : []
+            selectedJob ? mergedReviews.filter((r) => r.targetUid === selectedJob.employerId) : []
           }
           employerJobsCount={
             selectedJob
@@ -8126,16 +9548,16 @@ export default function App() {
           onOpenApplyPage={openApplyJobPage}
           onOpenResume={openResumePage}
           onOpenKyc={() => {
-            closeJobDetails();
+            closeJobDetails({ skipReturn: true });
             openSettingsSubscreen('verification');
           }}
           onOpenSubscriptions={() => {
-            closeJobDetails();
+            closeJobDetails({ skipReturn: true });
             navigateTo('subscriptions');
           }}
           onOpenJobMessage={(target) => {
-            closeJobDetails();
-            setActiveMessageTarget(target);
+            closeJobDetails({ skipReturn: true });
+            openMessageDrawer(target);
           }}
           commerceConfig={commerceConfig}
           appShareUrl={effectiveAppShareUrl}
@@ -8146,6 +9568,17 @@ export default function App() {
           }}
           onApply={async (job, note, eta, workerPhone) => {
             if (!uid) return;
+            const qualGate = evaluateQualificationGate(
+              job,
+              myPublicProfile?.qualifications,
+              isAdmin
+            );
+            if (!qualGate.canApply) {
+              showToast(qualGate.reason);
+              closeJobDetails({ skipReturn: true });
+              navigateTo('apply_job', { applyJobId: job.id });
+              return;
+            }
             const applicantName = myPublicProfile?.displayName || user?.displayName || 'Worker';
             const nowIso = new Date().toISOString();
             const applyPayload = {
@@ -8183,7 +9616,7 @@ export default function App() {
               attachments: [],
               initialStatus: isOnline ? 'queued' : 'paused_offline',
             });
-            closeJobDetails();
+            closeJobDetails({ skipReturn: true });
             showToast(
               isOnline
                 ? `Application sent for "${job.title}"! Syncing in background…`
@@ -8212,7 +9645,7 @@ export default function App() {
 
         <NotificationsDrawer
           isOpen={notifOpen}
-          onClose={() => setNotifOpen(false)}
+          onClose={() => closeNotificationsDrawer()}
           notifications={sortNotificationsForDisplay(notifications)}
           pushStatus={pushStatus}
           pushSubscribed={pushDiagnostics.pushSubscribed}
@@ -8344,6 +9777,9 @@ export default function App() {
                 initialTab: 'signup',
                 context: 'Continue with Google to post a new job on Work Workers.',
               });
+              return;
+            }
+            if (!requireKycForAction('post_job')) {
               return;
             }
             if (!requireSubscriptionAccess('postJobs')) {
@@ -8597,9 +10033,10 @@ export default function App() {
           currentUid={uid}
           currentName={getPublicDisplayName(myPublicProfile, user?.displayName || 'Work Workers Member')}
           incomingMessages={incomingJobMessages}
-          onClose={() => setActiveMessageTarget(null)}
+          backLabel={messageBackLabel}
+          onClose={() => closeMessageDrawer()}
           onRequireAuth={() => {
-            setActiveMessageTarget(null);
+            closeMessageDrawer({ skipReturn: true });
             openAuthModal({
               initialTab: 'signin',
               context: 'Continue with Google to chat directly with mobile push alerts.',
@@ -8665,64 +10102,10 @@ export default function App() {
 
         <OfflineIndicator message={t.offlineBanner} />
 
-        <AppIntroOverlay
+        <IntroVideoModal
           open={introOpen}
           appName={t.appName}
-          accentHex={getAccentHex(accentTheme, isDark)}
-          videoUrl={(publicConfig.INTRO_SCIFI_VIDEO_URL || publicConfig.DEV_SCIFI_VIDEO_URL || '').trim()}
-          manualReplay={introManualReplay}
-          isSignedIn={Boolean(uid)}
           referralCode={pendingReferralCode || initialUrlReferralCode}
-          initialRoleChoice={guestRoleChoice}
-          language={language}
-          onChangeLanguage={(next) => {
-            setLanguage(next);
-            syncPrefToBackend({ language: next });
-          }}
-          onSelectRoleAndContinue={(choice) => {
-            saveGuestRoleChoice(choice);
-            setGuestRoleChoice(choice);
-            if (uid && !isAdmin) {
-              const pubPatch: Partial<PublicProfile> = { networkIdentity: choice.identity };
-              const privPatch: Partial<PrivateUser> = { networkIdentity: choice.identity };
-              setMyPublicProfile((prev) => (prev ? { ...prev, ...pubPatch } : prev));
-              setPublicProfiles((prev) =>
-                prev.map((p) => (p.uid === uid ? { ...p, ...pubPatch } : p))
-              );
-              setMyPrivateUser((prev) => (prev ? { ...prev, ...privPatch } : prev));
-              void enqueueSyncTask({
-                kind: 'profile_update',
-                label: `Save Onboarding Role (${getNetworkIdentityLabel(choice.identity)})`,
-                uid,
-                payload: { uid, pub: pubPatch, priv: privPatch },
-                attachments: [],
-                initialStatus: isOnline ? 'queued' : 'paused_offline',
-              });
-            }
-            markAppIntroSeen();
-            setIntroOpen(false);
-            setIntroManualReplay(false);
-            if (!isAdmin) {
-              const targetTab: 'hiring' | 'shifts' =
-                choice.workIntent === 'hire' ? 'hiring' : 'shifts';
-              setMyWorkTab(targetTab);
-              navigateTo(choice.workIntent === 'hire' ? 'my_work' : 'explore', {
-                workTab: targetTab,
-                replace: true,
-              });
-            }
-            const refCode = (pendingReferralCode || initialUrlReferralCode || '').trim().toUpperCase();
-            if (!uid) {
-              if (refCode) autoOpenedReferralModalRef.current = true;
-              const categoryLabel = getNetworkIdentityLabel(choice.identity);
-              openAuthModal({
-                initialTab: 'signup',
-                context: refCode
-                  ? `Category "${categoryLabel}" selected · Referral code ${refCode} applied — continue with Google & add your profile!`
-                  : `Category "${categoryLabel}" selected — continue with Google to set up your profile.`,
-              });
-            }
-          }}
           onFinish={() => {
             markAppIntroSeen();
             setIntroOpen(false);
@@ -8730,16 +10113,40 @@ export default function App() {
           }}
         />
 
-        {/* Transient Completion Toast (portaled non-blocking layer above dialogs) */}
+        {/* Transient Completion / Clickable Alert Toast (portaled non-blocking layer above dialogs) */}
         {toast && (
           <OverlayPortal lockScroll={false} countsAsOverlay={false}>
-            <div
-              role="status"
-              aria-live="polite"
-              className={`pointer-events-none fixed bottom-24 md:bottom-6 right-4 sm:right-5 ${OVERLAY_Z.toast} max-w-[calc(100vw-2rem)] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2.5 text-xs font-semibold shadow-xl`}
-            >
-              {toast}
-            </div>
+            {toastAction ? (
+              <button
+                type="button"
+                role="status"
+                aria-live="polite"
+                onClick={() => {
+                  const fn = toastAction.onClick;
+                  if (toastTimerRef.current !== null) {
+                    window.clearTimeout(toastTimerRef.current);
+                    toastTimerRef.current = null;
+                  }
+                  setToast(null);
+                  setToastAction(null);
+                  fn();
+                }}
+                className={`fixed bottom-24 md:bottom-6 right-4 sm:right-5 ${OVERLAY_Z.toast} max-w-[calc(100vw-2rem)] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2.5 text-left text-xs font-semibold shadow-xl flex items-center gap-3 hover:brightness-110 transition cursor-pointer`}
+              >
+                <span className="line-clamp-2">{toast}</span>
+                <span className="shrink-0 rounded-lg bg-amber-400 px-2 py-1 text-[11px] font-bold text-slate-950 whitespace-nowrap">
+                  {toastAction.label || 'Open'}
+                </span>
+              </button>
+            ) : (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`pointer-events-none fixed bottom-24 md:bottom-6 right-4 sm:right-5 ${OVERLAY_Z.toast} max-w-[calc(100vw-2rem)] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2.5 text-xs font-semibold shadow-xl`}
+              >
+                {toast}
+              </div>
+            )}
           </OverlayPortal>
         )}
       </div>

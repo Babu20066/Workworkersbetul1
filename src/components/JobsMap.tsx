@@ -45,7 +45,7 @@ import {
   spreadOverlappingPinCoords,
 } from '../utils/mapPinStyles';
 import { CoMap } from './CoMap';
-import type { SearchAreaFocus } from '../utils/areaSearchAndStep';
+import { radiusKmToZoom, type SearchAreaFocus } from '../utils/areaSearchAndStep';
 
 interface JobsMapProps {
   jobs: Job[];
@@ -73,6 +73,8 @@ interface JobsMapProps {
   onClearSearchArea?: () => void;
   topPeekMode?: boolean;
   showFloatingGps?: boolean;
+  activeRadiusKm?: number;
+  highlightCategory?: JobCategory | null;
 }
 
 const CATEGORY_ICON_MAP: Record<JobCategory, React.ComponentType<{ className?: string }>> = {
@@ -173,6 +175,61 @@ const MapCapabilitiesGuard: React.FC<{
   return null;
 };
 
+const SearchAreaRadiusCircle: React.FC<{
+  center: Coordinates | null;
+  radiusKm: number;
+  tone: 'amber' | 'blue';
+}> = ({ center, radiusKm, tone }) => {
+  const map = useMap('jobs-explore-map');
+  const circleRef = useRef<google.maps.Circle | null>(null);
+
+  useEffect(() => {
+    const g = (window as unknown as { google?: typeof google }).google;
+    if (!map || !g?.maps?.Circle || !center || radiusKm <= 0) {
+      if (circleRef.current) {
+        circleRef.current.setMap(null);
+        circleRef.current = null;
+      }
+      return;
+    }
+
+    const stroke = tone === 'amber' ? '#D97706' : '#2563EB';
+    const fill = tone === 'amber' ? '#F59E0B' : '#3B82F6';
+    const radiusMeters = Math.min(radiusKm * 1000, 100000);
+
+    if (!circleRef.current) {
+      circleRef.current = new g.maps.Circle({
+        map,
+        center,
+        radius: radiusMeters,
+        strokeColor: stroke,
+        strokeOpacity: 0.72,
+        strokeWeight: 2,
+        fillColor: fill,
+        fillOpacity: tone === 'amber' ? 0.1 : 0.06,
+        clickable: false,
+      });
+    } else {
+      circleRef.current.setCenter(center);
+      circleRef.current.setRadius(radiusMeters);
+      circleRef.current.setOptions({
+        strokeColor: stroke,
+        fillColor: fill,
+        fillOpacity: tone === 'amber' ? 0.1 : 0.06,
+      });
+    }
+
+    return () => {
+      if (circleRef.current) {
+        circleRef.current.setMap(null);
+        circleRef.current = null;
+      }
+    };
+  }, [map, center?.lat, center?.lng, radiusKm, tone]);
+
+  return null;
+};
+
 const MapCameraController: React.FC<{
   mappedJobs: Job[];
   jobsFingerprint: string;
@@ -238,10 +295,9 @@ const MapCameraController: React.FC<{
       const areaKey = `${searchAreaFocus.lat.toFixed(4)},${searchAreaFocus.lng.toFixed(4)}:${searchAreaFocus.radiusKm || 0}:${areaFocusTick}`;
       if (lastAreaKeyRef.current !== areaKey) {
         lastAreaKeyRef.current = areaKey;
-        const r = searchAreaFocus.radiusKm || 5;
-        const zoom = r <= 3 ? 14 : r <= 10 ? 13 : 12;
+        const r = searchAreaFocus.radiusKm || 0;
         map.panTo({ lat: searchAreaFocus.lat, lng: searchAreaFocus.lng });
-        map.setZoom(zoom);
+        map.setZoom(radiusKmToZoom(r > 0 ? r : 5));
       }
       return;
     }
@@ -325,6 +381,8 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
   onClearSearchArea,
   topPeekMode = false,
   showFloatingGps = true,
+  activeRadiusKm = 0,
+  highlightCategory = null,
 }) => {
   const [nearMeTick, setNearMeTick] = useState(0);
   const [fitAllTick, setFitAllTick] = useState(0);
@@ -433,6 +491,8 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
         onClearSearchArea={onClearSearchArea}
         topPeekMode={topPeekMode}
         showFloatingGps={showFloatingGps}
+        activeRadiusKm={activeRadiusKm}
+        highlightCategory={highlightCategory}
       />
     );
   }
@@ -440,7 +500,7 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
   const initialCamera = searchAreaFocus
     ? {
         center: { lat: searchAreaFocus.lat, lng: searchAreaFocus.lng },
-        zoom: searchAreaFocus.radiusKm && searchAreaFocus.radiusKm <= 3 ? 14 : 13,
+        zoom: radiusKmToZoom(searchAreaFocus.radiusKm && searchAreaFocus.radiusKm > 0 ? searchAreaFocus.radiusKm : 5),
       }
     : resolveDefaultMapCamera({
         userCoords,
@@ -511,7 +571,7 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
           </span>
           <span className="font-mono tabular-nums text-[11px] truncate">
             {mappedJobs.length} {mappedJobs.length === 1 ? 'pin' : 'pins'}
-            {searchAreaFocus ? '' : userCoords ? ' · Live Location' : ''}
+            {activeRadiusKm > 0 ? ` · ${activeRadiusKm} km range` : searchAreaFocus ? '' : userCoords ? ' · Live Location' : ''}
           </span>
           {searchAreaFocus && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold max-w-[180px]">
@@ -668,6 +728,21 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
               searchAreaFocus={searchAreaFocus}
               areaFocusTick={areaFocusTick}
             />
+            <SearchAreaRadiusCircle
+              center={
+                searchAreaFocus
+                  ? { lat: searchAreaFocus.lat, lng: searchAreaFocus.lng }
+                  : userCoords
+              }
+              radiusKm={
+                activeRadiusKm > 0
+                  ? activeRadiusKm
+                  : searchAreaFocus?.radiusKm && searchAreaFocus.radiusKm > 0
+                  ? searchAreaFocus.radiusKm
+                  : 0
+              }
+              tone={searchAreaFocus ? 'amber' : 'blue'}
+            />
 
             {advancedMarkersReady && searchAreaFocus && (
               <AdvancedMarker
@@ -723,20 +798,24 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
               });
               const CategoryIcon = CATEGORY_ICON_MAP[visual.category] || Store;
               const wage = formatJobWage(job);
+              const matchesHighlight = !highlightCategory || job.category === highlightCategory;
               return (
                 <AdvancedMarker
                   key={job.id}
                   position={{ lat: displayLat, lng: displayLng }}
                   title={`${job.title} — ${job.shopName} (${wage.full})`}
-                  zIndex={isSelected ? 550 : job.employerVerified ? 150 : 30}
+                  zIndex={isSelected ? 550 : matchesHighlight && highlightCategory ? 320 : job.employerVerified ? 150 : 30}
                   onClick={() => {
                     updatePreviewJobId(job.id);
                     setPanTick((n) => n + 1);
                   }}
                 >
                   <div
-                    className="flex flex-col items-center cursor-pointer transition-transform duration-150 hover:scale-105"
-                    style={{ transform: isSelected ? 'scale(1.1)' : 'scale(1)' }}
+                    className="flex flex-col items-center cursor-pointer transition-all duration-150 hover:scale-105"
+                    style={{
+                      transform: isSelected ? 'scale(1.12)' : matchesHighlight && highlightCategory ? 'scale(1.06)' : 'scale(1)',
+                      opacity: matchesHighlight || isSelected ? 1 : 0.72,
+                    }}
                   >
                     <div
                       className="flex items-center gap-1.5 pl-1 pr-2.5 py-1 whitespace-nowrap"

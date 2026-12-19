@@ -14,6 +14,7 @@ import {
   Smartphone,
   Trash2,
   Upload,
+  Wallet,
   X,
 } from 'lucide-react';
 import type { PaymentRequestPurpose, PlatformCommerceConfig } from '../types';
@@ -40,6 +41,8 @@ interface UpiPaymentModalProps {
   planName?: string;
   durationDays?: number;
   commerceConfig: PlatformCommerceConfig;
+  walletBalance?: number;
+  onPayWithWallet?: () => Promise<void>;
   onSubmitProof: (payload: { utrNumber: string; receiptImageUrl: string }) => Promise<void>;
 }
 
@@ -56,6 +59,8 @@ export const UpiPaymentModal: React.FC<UpiPaymentModalProps> = ({
   planName,
   durationDays,
   commerceConfig,
+  walletBalance,
+  onPayWithWallet,
   onSubmitProof,
 }) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -66,6 +71,7 @@ export const UpiPaymentModal: React.FC<UpiPaymentModalProps> = ({
   const [receiptUploadStatus, setReceiptUploadStatus] = useState<EagerUploadStatus | null>(null);
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [payingWithWallet, setPayingWithWallet] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeReceiptTokenRef = useRef<string>('');
@@ -281,6 +287,49 @@ export const UpiPaymentModal: React.FC<UpiPaymentModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Optional Instant Wallet Payment (Firebase) */}
+          {purpose !== 'wallet_topup' && onPayWithWallet && typeof walletBalance === 'number' && (
+            <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                  <Wallet className="w-4 h-4 shrink-0" />
+                  <span>Optional: Pay Instantly with Wallet</span>
+                </div>
+                <div className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 mt-0.5 font-mono tabular-nums">
+                  Available: {formatINR(walletBalance)} · Recorded in Firebase
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={submitting || payingWithWallet || walletBalance < safeFinalAmount}
+                onClick={async () => {
+                  setError(null);
+                  setPayingWithWallet(true);
+                  try {
+                    await onPayWithWallet();
+                    onClose();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Wallet payment failed.');
+                  } finally {
+                    setPayingWithWallet(false);
+                  }
+                }}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+              >
+                {payingWithWallet ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Processing…
+                  </>
+                ) : walletBalance >= safeFinalAmount ? (
+                  <>Pay {formatINR(safeFinalAmount)} from Wallet</>
+                ) : (
+                  <>Low Balance</>
+                )}
+              </button>
+            </div>
+          )}
 
           {/* Set 2: Official Admin UPI QR & Deep Link */}
           <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/20 p-4 space-y-3">

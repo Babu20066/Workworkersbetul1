@@ -173,6 +173,12 @@ interface AdminDashboardViewProps {
     payoutReference?: string
   ) => Promise<void>;
   onMarkCommissionPaid?: (commissionId: string, payoutReference: string) => Promise<void>;
+  onDeleteUserKyc?: (targetUid: string) => Promise<void>;
+  onDeletePaymentRequest?: (requestId: string) => Promise<void>;
+  onDeleteReferralCommission?: (commissionId: string) => Promise<void>;
+  firestoreAppsCount?: number;
+  firestoreReviewsCount?: number;
+  firestoreWalletPaymentsCount?: number;
   onToggleSuspend: (uid: string, suspend: boolean) => Promise<void>;
   onToggleProfileCoreLock?: (uid: string, locked: boolean) => Promise<void>;
   onDeleteUser?: (uid: string) => Promise<void>;
@@ -238,6 +244,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onUpdateUserMembership,
   onReviewPaymentRequest,
   onMarkCommissionPaid,
+  onDeleteUserKyc,
+  onDeletePaymentRequest,
+  onDeleteReferralCommission,
+  firestoreAppsCount = 0,
+  firestoreReviewsCount = 0,
+  firestoreWalletPaymentsCount = 0,
   onToggleSuspend,
   onToggleProfileCoreLock,
   onDeleteUser,
@@ -282,6 +294,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   // Incoming UPI Payments & Outgoing Withdrawals filters & notes
   const [paymentNoteById, setPaymentNoteById] = useState<Record<string, string>>({});
   const [paymentFilter, setPaymentFilter] = useState<'pending' | 'all'>('pending');
+  const [paymentSearch, setPaymentSearch] = useState('');
+  const [referralSearch, setReferralSearch] = useState('');
   const [withdrawalFilter, setWithdrawalFilter] = useState<'pending' | 'all'>('pending');
   const [withdrawalRefById, setWithdrawalRefById] = useState<Record<string, string>>({});
   const [withdrawalNoteById, setWithdrawalNoteById] = useState<Record<string, string>>({});
@@ -584,12 +598,34 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     (p) => p.purpose !== 'withdrawal_request'
   );
   const pendingIncomingPayments = incomingPayments.filter((p) => p.status === 'pending');
-  const filteredIncomingPayments =
+  const paymentSearchNorm = paymentSearch.trim().toLowerCase();
+  const filteredIncomingPayments = (
     paymentFilter === 'pending'
       ? pendingIncomingPayments
       : [...incomingPayments].sort(
           (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
-        );
+        )
+  ).filter((p) => {
+    if (!paymentSearchNorm) return true;
+    return (
+      (p.userName || '').toLowerCase().includes(paymentSearchNorm) ||
+      (p.userEmail || '').toLowerCase().includes(paymentSearchNorm) ||
+      (p.utrNumber || '').toLowerCase().includes(paymentSearchNorm) ||
+      (p.planName || '').toLowerCase().includes(paymentSearchNorm)
+    );
+  });
+
+  const referralSearchNorm = referralSearch.trim().toLowerCase();
+  const filteredCommissions = effectiveCommissions.filter((c) => {
+    if (!referralSearchNorm) return true;
+    return (
+      (c.referrerName || '').toLowerCase().includes(referralSearchNorm) ||
+      (c.referredName || '').toLowerCase().includes(referralSearchNorm) ||
+      (c.referrerUpiId || '').toLowerCase().includes(referralSearchNorm) ||
+      (c.payoutReference || '').toLowerCase().includes(referralSearchNorm) ||
+      (c.subscriptionPlanName || '').toLowerCase().includes(referralSearchNorm)
+    );
+  });
 
   const withdrawalRequests = effectivePaymentRequests.filter(
     (p) => p.purpose === 'withdrawal_request'
@@ -1058,6 +1094,55 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 {activeProCount} Pro · {verifiedKycUsers.length} Verified
               </div>
             </button>
+          </div>
+
+          {/* Hybrid Cloud Architecture Strip — Live Sync Overview */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="rounded-2xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="text-xs font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                  <Database className="w-4 h-4 shrink-0" />
+                  <span>Google Sheets + Drive (Apps Script)</span>
+                </div>
+                <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 leading-relaxed">
+                  KYC details &amp; ID images · Payment requests &amp; screenshots · Referral records &amp; commissions · Full delete supported.
+                </p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-emerald-900/90 dark:text-emerald-200 pt-1">
+                  <span>KYC: {nonAdminUsers.filter((u) => u.idType && u.idType !== 'none').length}</span>
+                  <span>· Payments: {incomingPayments.length + withdrawalRequests.length}</span>
+                  <span>· Referrals: {effectiveCommissions.length}</span>
+                </div>
+              </div>
+              <span
+                className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${
+                  appsScriptConnected
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                }`}
+              >
+                {appsScriptConnected ? 'Live' : 'Local'}
+              </span>
+            </div>
+
+            <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/20 p-4 flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="text-xs font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                  <Shield className="w-4 h-4 shrink-0" />
+                  <span>Firebase Firestore (Real-Time)</span>
+                </div>
+                <p className="text-[11px] text-indigo-800/80 dark:text-indigo-300/80 leading-relaxed">
+                  Job applications · Live chats · OTP verification · Mutual reviews · Optional wallet payments.
+                </p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-indigo-900/90 dark:text-indigo-200 pt-1">
+                  <span>Apps: {firestoreAppsCount}</span>
+                  <span>· Reviews: {firestoreReviewsCount}</span>
+                  <span>· Wallet Pay: {firestoreWalletPaymentsCount}</span>
+                </div>
+              </div>
+              <span className="px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 bg-indigo-600 text-white">
+                Cloud
+              </span>
+            </div>
           </div>
 
           {/* Mobile One-Tap Module Launcher Grid (Thumb-Ergonomic) */}
@@ -1805,6 +1890,37 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           >
                             <XCircle className="w-3.5 h-3.5" />
                             Reject
+                          </button>
+                        )}
+                        {onDeleteUserKyc && (docs.length > 0 || (u.idType && u.idType !== 'none') || u.verificationStatus !== 'unverified') && (
+                          <button
+                            type="button"
+                            disabled={isRowSyncing || Boolean(busyKeys[`kyc_del:${u.uid}`])}
+                            onClick={() =>
+                              askConfirm({
+                                title: `Delete KYC Records for ${memberName}?`,
+                                description:
+                                  'Removes KYC ID details from Google Sheets and permanently trashes front/back ID images from Google Drive.',
+                                details: [
+                                  `Member: ${memberName}`,
+                                  `Documents to remove: ${docs.length}`,
+                                  'Status will reset to Unverified.',
+                                ],
+                                confirmLabel: 'Yes, Delete KYC & Images',
+                                destructive: true,
+                                onConfirm: () => {
+                                  runBackgroundAction(
+                                    `kyc_del:${u.uid}`,
+                                    `Deleting KYC records for ${memberName}`,
+                                    () => onDeleteUserKyc(u.uid)
+                                  );
+                                },
+                              })
+                            }
+                            className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 dark:hover:bg-red-950/30 dark:hover:text-red-400 disabled:opacity-50 text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
                           </button>
                         )}
                       </div>
@@ -2567,11 +2683,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
        * ===================================================================== */}
       {tab === 'payments' && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              Verify UTR &amp; payment receipt screenshot against your bank/UPI app. Approved subscription revenue credits into the Shared Admin Treasury Wallet.
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={paymentSearch}
+                onChange={(e) => setPaymentSearch(e.target.value)}
+                placeholder="Search UTR, member name, email, or plan..."
+                className="w-full min-h-[40px] pl-9 pr-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+              />
             </div>
-            <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs">
+            <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs shrink-0 self-start md:self-auto">
               <button
                 type="button"
                 onClick={() => setPaymentFilter('pending')}
@@ -2595,6 +2718,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 All ({incomingPayments.length})
               </button>
             </div>
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+            Stored in Google Sheets &amp; Drive via Apps Script. Delete removes both the Sheet row and the Drive receipt screenshot.
           </div>
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
@@ -2772,6 +2898,37 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           </button>
                         </div>
                       )}
+                      {onDeletePaymentRequest && (
+                        <button
+                          type="button"
+                          disabled={isRowSyncing || Boolean(busyKeys[`pay_del:${req.id}`])}
+                          onClick={() =>
+                            askConfirm({
+                              title: 'Delete Payment Request & Screenshot?',
+                              description: `Permanently delete ${formatINR(req.finalAmount)} request (UTR: ${req.utrNumber}) from Google Sheets and trash its receipt image in Google Drive.`,
+                              details: [
+                                `Member: ${req.userName}`,
+                                `Status: ${req.status}`,
+                                hasReceipt ? 'Drive screenshot will also be deleted.' : 'No screenshot attached.',
+                              ],
+                              confirmLabel: 'Yes, Delete Record',
+                              destructive: true,
+                              onConfirm: () => {
+                                runBackgroundAction(
+                                  `pay_del:${req.id}`,
+                                  `Deleting payment request ${req.utrNumber}`,
+                                  () => onDeletePaymentRequest(req.id)
+                                );
+                              },
+                            })
+                          }
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 dark:hover:bg-red-950/30 dark:hover:text-red-400 disabled:opacity-50 text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 self-start lg:self-center"
+                          title="Delete payment request & Drive image"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
+                      )}
                     </div>
                   );
                 })}
@@ -2863,14 +3020,30 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </div>
           </div>
 
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={referralSearch}
+                onChange={(e) => setReferralSearch(e.target.value)}
+                placeholder="Search referrer, subscriber, UPI ID, or UTR..."
+                className="w-full min-h-[40px] pl-9 pr-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Synced with Google Sheets via Apps Script ({filteredCommissions.length} shown)
+            </div>
+          </div>
+
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-            {effectiveCommissions.length === 0 ? (
+            {filteredCommissions.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
-                No referral commission records yet. Commissions distribute across L1/L2/L3 automatically when referred members subscribe to Pro plans.
+                No referral commission records match right now. Commissions distribute across L1/L2/L3 automatically when referred members subscribe to Pro plans.
               </div>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {effectiveCommissions.map((comm) => {
+                {filteredCommissions.map((comm) => {
                   const rowKey = `comm:${comm.id}`;
                   const isRowSyncing = Boolean(busyKeys[rowKey]);
                   const referrerUser = userByUid[comm.referrerUid];
@@ -3021,6 +3194,37 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             Mark Transferred to UPI
                           </button>
                         </div>
+                      )}
+                      {onDeleteReferralCommission && (
+                        <button
+                          type="button"
+                          disabled={isRowSyncing || Boolean(busyKeys[`comm_del:${comm.id}`])}
+                          onClick={() =>
+                            askConfirm({
+                              title: 'Delete Referral Commission Record?',
+                              description: `Permanently delete the ${formatINR(comm.commissionAmount)} (L${lvl}) commission record for ${comm.referrerName} from Google Sheets.`,
+                              details: [
+                                `Referrer: ${comm.referrerName}`,
+                                `Subscriber: ${comm.referredName}`,
+                                `Plan: ${comm.subscriptionPlanName}`,
+                              ],
+                              confirmLabel: 'Yes, Delete Commission',
+                              destructive: true,
+                              onConfirm: () => {
+                                runBackgroundAction(
+                                  `comm_del:${comm.id}`,
+                                  `Deleting commission record for ${comm.referrerName}`,
+                                  () => onDeleteReferralCommission(comm.id)
+                                );
+                              },
+                            })
+                          }
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 dark:hover:bg-red-950/30 dark:hover:text-red-400 disabled:opacity-50 text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+                          title="Delete referral record"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
                       )}
                     </div>
                   );

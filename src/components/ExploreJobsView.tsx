@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   BadgeCheck,
   Bookmark,
+  Briefcase,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -11,6 +13,7 @@ import {
   Compass,
   Crosshair,
   Flame,
+  FolderKanban,
   History,
   LayoutGrid,
   List,
@@ -26,6 +29,10 @@ import {
   SlidersHorizontal,
   Sparkles,
   SplitSquareHorizontal,
+  Star,
+  Store,
+  Truck,
+  Wrench,
   X,
   Zap,
 } from 'lucide-react';
@@ -59,6 +66,8 @@ import {
 import { JobsMap } from './JobsMap';
 import { MovablePostJobFab } from './MovablePostJobFab';
 import { AnimeEmptyStateCard } from './AnimeMascotCompanion';
+import { CATEGORY_PIN_STYLES } from '../utils/mapPinStyles';
+import { buildJobCategoryGroups, normalizeJobCategory, type JobCategoryGroup } from '../utils/jobGroups';
 import {
   TOP_MAP_HALF_PCT,
   TOP_MAP_MAX_PCT,
@@ -92,8 +101,18 @@ const AREA_RADIUS_OPTIONS = [
   { km: 5, label: '5 km' },
   { km: 10, label: '10 km' },
   { km: 25, label: '25 km' },
+  { km: 50, label: '50 km' },
   { km: 0, label: 'All Area' },
 ] as const;
+
+const GROUP_ICON_MAP: Record<JobCategory, React.ComponentType<{ className?: string }>> = {
+  shops: Store,
+  trades: Wrench,
+  delivery: Truck,
+  cleaning: Sparkles,
+  office: Briefcase,
+  other: Star,
+};
 
 const GooglePlacesAreaSuggestions: React.FC<{
   query: string;
@@ -387,6 +406,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
   const [maxRadiusKm, setMaxRadiusKm] = useState<number>(workPrefs.defaultRadiusKm);
   const [showFilters, setShowFilters] = useState(false);
   const [viewMode, setViewMode] = useState<ExploreViewMode>(getInitialViewMode);
+  const [groupDisplayMode, setGroupDisplayMode] = useState<'sets' | 'all'>('sets');
   const [activePinJobId, setActivePinJobId] = useState<string | null>(null);
   const [focusJobTick, setFocusJobTick] = useState(0);
   const [seeding, setSeeding] = useState(false);
@@ -959,8 +979,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
   };
 
   const areaDirectoryQuickChips = useMemo(
-    () => buildLocalAreaDirectory(openJobs).slice(0, 6),
-    [openJobs]
+    () => buildLocalAreaDirectory(openJobs, maxRadiusKm > 0 ? maxRadiusKm : 5).slice(0, 6),
+    [openJobs, maxRadiusKm]
   );
 
   const localAreaSuggestions = useMemo(
@@ -968,14 +988,15 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     [areaInput, openJobs]
   );
 
-  const areaFilterResult = useMemo(
+  // All jobs in the active area/range (ignores selected Job Set so the map ALWAYS shows EVERY pin in range)
+  const allInRangeResult = useMemo(
     () =>
       filterAndSortJobsForArea({
         jobs: openJobs,
         searchQuery: search,
         searchAreaFocus,
         userCoords,
-        category,
+        category: 'all',
         payPeriod,
         sortBy,
         verifiedOnly,
@@ -990,7 +1011,6 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       search,
       searchAreaFocus,
       userCoords,
-      category,
       payPeriod,
       sortBy,
       verifiedOnly,
@@ -1002,7 +1022,58 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     ]
   );
 
-  const jobsWithDistance = areaFilterResult.items;
+  const jobCategoryGroups = useMemo(
+    () => buildJobCategoryGroups(allInRangeResult.items, categoryLabels),
+    [allInRangeResult.items, categoryLabels]
+  );
+
+  // Jobs filtered to the opened Job Set (when a user taps a group card)
+  const jobsWithDistance = useMemo(() => {
+    if (category === 'all') return allInRangeResult.items;
+    return allInRangeResult.items.filter(
+      ({ job }) => normalizeJobCategory(job) === category
+    );
+  }, [allInRangeResult.items, category]);
+
+  const activeJobGroup: JobCategoryGroup | null = useMemo(
+    () =>
+      category === 'all'
+        ? null
+        : jobCategoryGroups.find((g) => g.id === category) || {
+            id: category,
+            label: categoryLabels[category] || category,
+            items: jobsWithDistance,
+            count: jobsWithDistance.length,
+            verifiedCount: 0,
+            escrowCount: 0,
+            minPay: 0,
+            maxPay: 0,
+            payUnitLabel: 'shift',
+            nearestKm: null,
+            previewTitles: [],
+          },
+    [category, jobCategoryGroups, categoryLabels, jobsWithDistance]
+  );
+
+  // Show Job Sets overview by default when no specific set is opened and user isn't searching
+  const showJobSetsOverview =
+    groupDisplayMode === 'sets' &&
+    category === 'all' &&
+    search.trim().length === 0 &&
+    !savedOnly;
+
+  // Pressing Escape while inside an opened Job Set returns straight back to All Sets
+  useEffect(() => {
+    if (typeof window === 'undefined' || category === 'all') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      e.preventDefault();
+      setCategory('all');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [category]);
 
   const finishSearchEditing = useCallback(() => {
     setAreaDropdownOpen(false);
@@ -1114,6 +1185,11 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     }, 80);
   };
 
+  // Map ALWAYS shows ALL pins within the selected range regardless of which Job Set is opened
+  const allMappedJobsArray = useMemo(
+    () => allInRangeResult.items.map((x) => x.job),
+    [allInRangeResult.items]
+  );
   const mappedJobsArray = useMemo(() => jobsWithDistance.map((x) => x.job), [jobsWithDistance]);
 
   const activeSpotIndex = useMemo(
@@ -1263,7 +1339,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           if (search.trim()) commitRecentSearch(search);
           onSelectJob(job);
         }}
-        className={`glass-3d-card shine-card-3d job-card-perf rounded-3xl border cursor-pointer app-row-tap card-elevate flex flex-col justify-between hover:-translate-y-1 transition-[transform,border-color] duration-200 group ${
+        className={`glass-3d-card shine-card-3d job-card-perf rounded-3xl border cursor-pointer app-row-tap card-elevate flex flex-col justify-between hover:scale-[1.015] hover:-translate-y-1 hover:shadow-[0_18px_38px_-14px_rgba(67,56,202,0.28)] dark:hover:shadow-[0_18px_38px_-14px_rgba(56,189,248,0.22)] transition-[transform,box-shadow,border-color] duration-200 ease-out group ${
           workPrefs.compactJobCards ? 'p-3.5' : 'p-4 sm:p-5'
         } ${
           isHighlighted
@@ -1464,10 +1540,10 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           if (search.trim()) commitRecentSearch(search);
           onSelectJob(job);
         }}
-        className={`job-list-row-perf rounded-xl border bg-white dark:bg-slate-900 px-3.5 py-3 cursor-pointer transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+        className={`job-list-row-perf rounded-xl border bg-white dark:bg-slate-900 px-3.5 py-3 cursor-pointer hover:scale-[1.008] hover:shadow-md transition-[transform,box-shadow,border-color] duration-200 ease-out flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
           isHighlighted
             ? 'brand-border ring-1 ring-blue-600/20'
-            : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+            : 'border-slate-200 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-500/40'
         }`}
       >
         <div className="min-w-0 flex-1 space-y-0.5">
@@ -1605,7 +1681,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           >
             <div className="w-full h-full">
               <JobsMap
-                jobs={mappedJobsArray}
+                jobs={allMappedJobsArray}
                 selectedJobId={activePinJobId}
                 onSelectJob={(job) => {
                   setActivePinJobId(job.id);
@@ -1629,6 +1705,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                 onClearSearchArea={handleClearSearchArea}
                 topPeekMode
                 showFloatingGps={floatingGpsVisible}
+                activeRadiusKm={maxRadiusKm}
+                highlightCategory={category !== 'all' ? category : null}
               />
             </div>
           </div>
@@ -1980,6 +2058,52 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                 )}
               </button>
             </div>
+          </div>
+        </div>
+
+        {/* Always-Visible Compact Area & Range Bar (keeps map pins & job sets synced) */}
+        <div
+          data-testid="explore-range-strip"
+          className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100/90 dark:border-slate-800/80 overflow-x-auto no-scrollbar"
+        >
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mr-0.5 inline-flex items-center gap-1 whitespace-nowrap">
+              <Compass className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+              Range:
+            </span>
+            {AREA_RADIUS_OPTIONS.map((opt) => (
+              <button
+                key={opt.km}
+                type="button"
+                onClick={() => handleRadiusSelect(opt.km)}
+                aria-pressed={maxRadiusKm === opt.km}
+                className={`min-h-[28px] px-2.5 py-0.5 rounded-xl text-[11px] font-bold whitespace-nowrap transition-all duration-150 ${
+                  maxRadiusKm === opt.km
+                    ? 'bg-amber-600 text-white shadow-sm'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-amber-100/80 dark:hover:bg-slate-700'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+            {searchAreaFocus && (
+              <button
+                type="button"
+                onClick={handleClearSearchArea}
+                title="Clear searched area"
+                className="min-h-[26px] px-2 py-0.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300/80 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[10px] font-bold inline-flex items-center gap-1 max-w-[140px] whitespace-nowrap"
+              >
+                <MapPin className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{searchAreaFocus.label.split(',')[0]}</span>
+                <X className="w-2.5 h-2.5 shrink-0" />
+              </button>
+            )}
+            <span className="font-mono text-[10px] font-bold tabular-nums px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-sky-300 whitespace-nowrap">
+              {allMappedJobsArray.length} {allMappedJobsArray.length === 1 ? 'pin' : 'pins'}
+            </span>
           </div>
         </div>
 
@@ -2387,7 +2511,89 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
         </div>
       )}
 
-      {/* Main Content Area — 4 Clear Views */}
+      {/* Job Sets Header / Open Group Back Bar (Cards & List & Split modes) */}
+      {(viewMode === 'cards' || viewMode === 'list' || viewMode === 'split') && !loading && (
+        <div className="flex items-center justify-between gap-2.5 flex-wrap px-1 pt-0.5">
+          {category !== 'all' && activeJobGroup ? (
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setCategory('all')}
+                data-testid="explore-back-to-sets"
+                className="min-h-[36px] px-3 py-1.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 shadow-xs transition active:scale-95 shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>All Sets</span>
+              </button>
+              <div className="min-w-0">
+                <h2 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                  {activeJobGroup.label} Set
+                </h2>
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                  {jobsWithDistance.length} {jobsWithDistance.length === 1 ? 'job' : 'jobs'} in this group ·{' '}
+                  {allMappedJobsArray.length} total pins on map
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-500/15 border border-blue-200/70 dark:border-blue-500/30 flex items-center justify-center shrink-0">
+                <FolderKanban className="w-4 h-4 brand-text" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate leading-tight">
+                  {showJobSetsOverview ? 'Job Sets by Type' : 'All Matching Jobs'}
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {showJobSetsOverview
+                    ? `${jobCategoryGroups.length} sets · ${allMappedJobsArray.length} total pins${maxRadiusKm > 0 ? ` within ${maxRadiusKm} km` : ''}`
+                    : `${jobsWithDistance.length} open jobs${maxRadiusKm > 0 ? ` within ${maxRadiusKm} km` : ''}`}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {(viewMode === 'cards' || viewMode === 'list') &&
+            category === 'all' &&
+            search.trim().length === 0 &&
+            !savedOnly && (
+              <div
+                role="group"
+                aria-label="Toggle sets or all jobs"
+                className="inline-flex items-center p-0.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xs shrink-0"
+              >
+                <button
+                  type="button"
+                  data-testid="explore-display-mode-sets"
+                  onClick={() => setGroupDisplayMode('sets')}
+                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-all ${
+                    groupDisplayMode === 'sets'
+                      ? 'brand-btn shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <FolderKanban className="w-3 h-3" />
+                  Sets ({jobCategoryGroups.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="explore-display-mode-all"
+                  onClick={() => setGroupDisplayMode('all')}
+                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-all ${
+                    groupDisplayMode === 'all'
+                      ? 'brand-btn shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <LayoutGrid className="w-3 h-3" />
+                  All ({allInRangeResult.items.length})
+                </button>
+              </div>
+            )}
+        </div>
+      )}
+
+      {/* Main Content Area — Job Sets Overview + 4 Clear Views */}
       {viewMode === 'cards' && (
         <div>
           {loading ? (
@@ -2399,6 +2605,96 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                 />
               ))}
             </div>
+          ) : showJobSetsOverview ? (
+            jobCategoryGroups.length === 0 ? (
+              renderEmptyState()
+            ) : (
+              <div
+                data-testid="explore-job-sets-grid"
+                className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-4"
+              >
+                {jobCategoryGroups.map((group) => {
+                  const Icon = GROUP_ICON_MAP[group.id] || Store;
+                  const pinStyle = CATEGORY_PIN_STYLES[group.id] || CATEGORY_PIN_STYLES.other;
+                  const accent = isDark ? pinStyle.accentDarkHex : pinStyle.accentHex;
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      data-testid={`job-set-card-${group.id}`}
+                      onClick={() => setCategory(group.id)}
+                      className="text-left glass-3d-card shine-card-3d rounded-3xl border border-white/95 dark:border-white/15 hover:border-indigo-300 dark:hover:border-sky-400/50 p-4 sm:p-5 flex flex-col justify-between gap-3 cursor-pointer hover:scale-[1.02] hover:-translate-y-1 hover:shadow-[0_20px_42px_-16px_rgba(67,56,202,0.3)] dark:hover:shadow-[0_20px_42px_-16px_rgba(56,189,248,0.22)] transition-[transform,box-shadow,border-color] duration-200 ease-out group"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className="w-12 h-12 rounded-2xl flex items-center justify-center text-white shadow-md shrink-0 transition-transform duration-200 group-hover:scale-105"
+                            style={{ backgroundColor: accent }}
+                          >
+                            <Icon className="w-5 h-5" />
+                          </span>
+                          <div className="min-w-0">
+                            <h3 className="font-display text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
+                              {group.label}
+                            </h3>
+                            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                              {group.count} {group.count === 1 ? 'open job' : 'open jobs'}
+                              {group.nearestKm !== null
+                                ? ` · from ${formatDistance(group.nearestKm, workPrefs.showDistanceInMeters)}`
+                                : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="shrink-0 font-mono text-xs font-extrabold tabular-nums px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white">
+                          {group.count}
+                        </span>
+                      </div>
+
+                      {group.previewTitles.length > 0 && (
+                        <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                          {group.previewTitles.map((title) => (
+                            <div key={title} className="truncate flex items-center gap-1.5">
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: accent }}
+                              />
+                              <span className="truncate">{title}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          {group.maxPay > 0 && (
+                            <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                              ₹{group.minPay > 0 && group.minPay !== group.maxPay ? `${group.minPay}–` : ''}
+                              {group.maxPay}/{group.payUnitLabel}
+                            </span>
+                          )}
+                          {group.verifiedCount > 0 && (
+                            <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold brand-text">
+                              <BadgeCheck className="w-3 h-3" />
+                              {group.verifiedCount}
+                            </span>
+                          )}
+                          {group.escrowCount > 0 && (
+                            <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              <ShieldCheck className="w-3 h-3" />
+                              {group.escrowCount}
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-bold brand-text whitespace-nowrap inline-flex items-center gap-0.5 group-hover:translate-x-0.5 transition-transform">
+                          Open Set
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )
           ) : jobsWithDistance.length === 0 ? (
             renderEmptyState()
           ) : (
@@ -2420,6 +2716,48 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                 />
               ))}
             </div>
+          ) : showJobSetsOverview ? (
+            jobCategoryGroups.length === 0 ? (
+              renderEmptyState()
+            ) : (
+              <div data-testid="explore-job-sets-list" className="space-y-2.5">
+                {jobCategoryGroups.map((group) => {
+                  const Icon = GROUP_ICON_MAP[group.id] || Store;
+                  const pinStyle = CATEGORY_PIN_STYLES[group.id] || CATEGORY_PIN_STYLES.other;
+                  const accent = isDark ? pinStyle.accentDarkHex : pinStyle.accentHex;
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => setCategory(group.id)}
+                      className="w-full text-left rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-300 dark:hover:border-sky-500/40 px-4 py-3.5 hover:scale-[1.008] hover:shadow-md transition-[transform,box-shadow,border-color] duration-200 ease-out flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className="w-10 h-10 rounded-xl flex items-center justify-center text-white shrink-0"
+                          style={{ backgroundColor: accent }}
+                        >
+                          <Icon className="w-4.5 h-4.5" />
+                        </span>
+                        <div className="min-w-0">
+                          <h3 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                            {group.label}
+                          </h3>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            {group.count} {group.count === 1 ? 'job' : 'jobs'}
+                            {group.previewTitles[0] ? ` · ${group.previewTitles[0]}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-xs font-bold brand-text whitespace-nowrap inline-flex items-center gap-1 shrink-0">
+                        Open ({group.count})
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )
           ) : jobsWithDistance.length === 0 ? (
             renderEmptyState()
           ) : (
@@ -2438,7 +2776,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             className="lg:col-span-6 lg:order-2 lg:sticky lg:top-20 h-[420px] lg:h-[calc(100vh-140px)] min-h-[420px]"
           >
             <JobsMap
-              jobs={mappedJobsArray}
+              jobs={allMappedJobsArray}
               selectedJobId={activePinJobId}
               onSelectJob={(job) => {
                 setActivePinJobId(job.id);
@@ -2463,6 +2801,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
               searchAreaFocus={searchAreaFocus}
               areaFocusTick={areaFocusTick}
               onClearSearchArea={handleClearSearchArea}
+              activeRadiusKm={maxRadiusKm}
+              highlightCategory={category !== 'all' ? category : null}
             />
           </div>
 
@@ -2494,7 +2834,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           className="h-[calc(100dvh-295px)] min-h-[390px] sm:h-[calc(100vh-220px)] sm:min-h-[500px] max-h-[760px]"
         >
           <JobsMap
-            jobs={mappedJobsArray}
+            jobs={allMappedJobsArray}
             selectedJobId={activePinJobId}
             onSelectJob={(job) => {
               setActivePinJobId(job.id);
@@ -2518,6 +2858,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             searchAreaFocus={searchAreaFocus}
             areaFocusTick={areaFocusTick}
             onClearSearchArea={handleClearSearchArea}
+            activeRadiusKm={maxRadiusKm}
+            highlightCategory={category !== 'all' ? category : null}
           />
         </div>
       )}

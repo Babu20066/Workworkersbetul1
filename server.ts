@@ -444,6 +444,11 @@ interface StoredPushRecord {
   id: string;
   recipientUid: string;
   category: 'jobs' | 'messages' | 'payments' | 'nearby' | 'system';
+  type?: string;
+  senderUid?: string;
+  senderName?: string;
+  jobTitle?: string;
+  targetView?: string;
   title: string;
   body: string;
   url: string;
@@ -602,6 +607,11 @@ function emitSseToUser(uid: string, eventName: string, payload: unknown): void {
 async function dispatchPushToUid(params: {
   recipientUid: string;
   category: 'jobs' | 'messages' | 'payments' | 'nearby' | 'system';
+  type?: string;
+  senderUid?: string;
+  senderName?: string;
+  jobTitle?: string;
+  targetView?: string;
   title: string;
   body: string;
   url?: string;
@@ -617,6 +627,11 @@ async function dispatchPushToUid(params: {
     id: `push_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
     recipientUid: params.recipientUid,
     category: params.category,
+    type: params.type ? clipText(params.type, 40) : undefined,
+    senderUid: params.senderUid ? clipText(params.senderUid, 128) : undefined,
+    senderName: params.senderName ? clipText(params.senderName, 80) : undefined,
+    jobTitle: params.jobTitle ? clipText(params.jobTitle, 160) : undefined,
+    targetView: params.targetView ? clipText(params.targetView, 64) : undefined,
     title: clipText(params.title, 120),
     body: clipText(params.body, 320),
     url: safeUrl,
@@ -658,7 +673,12 @@ async function dispatchPushToUid(params: {
       body: record.body,
       url: record.url,
       jobId: record.jobId,
+      jobTitle: record.jobTitle,
       category: record.category,
+      type: record.type,
+      senderUid: record.senderUid,
+      senderName: record.senderName,
+      targetView: record.targetView,
       tag: params.tag || `rozgarmap-${record.category}-${record.jobId || 'general'}`,
       urgent: Boolean(params.urgent),
       vibrate: getVibrationArray(prefs.vibrationPattern),
@@ -895,6 +915,11 @@ async function startServer() {
     const body = req.body as {
       recipientUid?: string;
       category?: 'jobs' | 'messages' | 'payments' | 'nearby' | 'system';
+      type?: string;
+      senderUid?: string;
+      senderName?: string;
+      jobTitle?: string;
+      targetView?: string;
       title?: string;
       message?: string;
       url?: string;
@@ -919,6 +944,11 @@ async function startServer() {
     const result = await dispatchPushToUid({
       recipientUid: body.recipientUid.trim(),
       category,
+      type: body.type,
+      senderUid: isValidUid(body.senderUid) ? body.senderUid.trim() : callerUid,
+      senderName: body.senderName,
+      jobTitle: body.jobTitle,
+      targetView: body.targetView,
       title: body.title || 'Work Workers Update',
       body: body.message || '',
       url: body.url,
@@ -1131,13 +1161,18 @@ async function startServer() {
     emitSseToUser(msg.recipientUid, 'job_message', msg);
     emitSseToUser(msg.senderUid, 'job_message', msg);
 
-    // Trigger real closed-app mobile Web Push to recipient
+    // Trigger real closed-app mobile Web Push to recipient with full chat deep-link metadata
     const pushResult = await dispatchPushToUid({
       recipientUid: msg.recipientUid,
       category: 'messages',
+      type: 'job_message',
+      senderUid: msg.senderUid,
+      senderName: msg.senderName,
+      jobTitle: msg.jobTitle,
+      targetView: 'chat',
       title: `${msg.senderName} · ${msg.jobTitle}`,
       body: msg.text,
-      url: `/?view=my_work&job=${encodeURIComponent(msg.jobId)}`,
+      url: `/?view=chat&job=${encodeURIComponent(msg.jobId)}&peer=${encodeURIComponent(msg.senderUid)}&peerName=${encodeURIComponent(msg.senderName)}&jobTitle=${encodeURIComponent(msg.jobTitle)}`,
       jobId: msg.jobId,
       urgent: true,
       actions: [
@@ -1366,20 +1401,31 @@ async function startServer() {
       ).trim(),
       appUrl: (process.env.APP_URL || '').trim(),
       hasControllerPin,
-      firebaseConfig: {
-        apiKey: (process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || '').trim(),
-        authDomain: (process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || '').trim(),
-        projectId: (process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '').trim(),
-        storageBucket: (process.env.VITE_FIREBASE_STORAGE_BUCKET || process.env.FIREBASE_STORAGE_BUCKET || '').trim(),
-        messagingSenderId: (process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || process.env.FIREBASE_MESSAGING_SENDER_ID || '').trim(),
-        appId: (process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || '').trim(),
-        databaseURL: (process.env.VITE_FIREBASE_DATABASE_URL || process.env.FIREBASE_DATABASE_URL || '').trim(),
-        firestoreDatabaseId: (
-          process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
-          process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
-          ''
-        ).trim(),
-      },
+      firebaseConfig: (() => {
+        const rawAppId = (process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || '').trim();
+        const normalizedAppId = /^\d+:(web|ios|android):[a-f0-9]+$/i.test(rawAppId)
+          ? `1:${rawAppId}`
+          : rawAppId;
+        return {
+          apiKey: (process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || '').trim(),
+          authDomain: (process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || '').trim(),
+          projectId: (process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '').trim(),
+          storageBucket: (process.env.VITE_FIREBASE_STORAGE_BUCKET || process.env.FIREBASE_STORAGE_BUCKET || '').trim(),
+          messagingSenderId: (process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || process.env.FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+          appId: normalizedAppId,
+          databaseURL: (process.env.VITE_FIREBASE_DATABASE_URL || process.env.FIREBASE_DATABASE_URL || '').trim(),
+          firestoreDatabaseId: (
+            process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
+            process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
+            ''
+          ).trim(),
+          measurementId: (
+            process.env.VITE_FIREBASE_MEASUREMENT_ID ||
+            process.env.FIREBASE_MEASUREMENT_ID ||
+            ''
+          ).trim(),
+        };
+      })(),
     });
   });
 

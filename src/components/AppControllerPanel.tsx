@@ -175,7 +175,7 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
     }
   }, [initialTab]);
 
-  // Global App Defaults state (saved to Google Sheet App_Config for all users)
+  // Global App Defaults state (saved to Firebase Firestore app_settings/default_appearance for all users)
   const [defaultsDraft, setDefaultsDraftRaw] = useState<AppAppearanceDefaults>(
     () => currentAppDefaults || BUILTIN_APP_DEFAULTS
   );
@@ -475,8 +475,8 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
       setDefaultsMsg({
         type: 'ok',
         text: res.savedToSheet
-          ? `Global defaults (${res.defaults.dpiScale} DPI, ${res.defaults.textStyle} text, ${res.defaults.accentTheme} theme) saved to Google Sheets for all users.`
-          : `Global defaults (${res.defaults.dpiScale} DPI) saved locally. Connect & deploy updated Code.gs to sync to Google Sheets for all visitors.`,
+          ? `Global defaults (${res.defaults.dpiScale} DPI, ${res.defaults.textStyle} text, ${res.defaults.accentTheme} theme) saved to Firebase Database — live for all users.`
+          : `Global defaults (${res.defaults.dpiScale} DPI) saved locally. Connect Firebase to sync live for all visitors.`,
       });
       onToast?.(`Global App Defaults saved (${res.defaults.dpiScale} DPI).`);
     } catch (err) {
@@ -837,7 +837,7 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
         </div>
       )}
 
-      {/* TAB 1B: GLOBAL APP DEFAULTS (SAVED IN GOOGLE SHEET App_Config) */}
+      {/* TAB 1B: GLOBAL APP DEFAULTS (SAVED IN FIREBASE FIRESTORE app_settings/default_appearance) */}
       {activeTab === 'defaults' && (
         <form onSubmit={handleSaveGlobalDefaults} className="space-y-4">
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-5">
@@ -848,8 +848,8 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
                   Global App Defaults (Visible to All Users)
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
-                  Set the default DPI, theme, text style, card style, and startup preferences saved in Google Sheets{' '}
-                  <code className="font-mono">App_Config</code>. Everyone sees these defaults automatically unless they choose their own personal overrides in Settings.
+                  Set the default DPI, theme, text style, card style, and startup preferences saved live in Firebase Database{' '}
+                  <code className="font-mono">app_settings/default_appearance</code>. Everyone sees these defaults automatically unless they choose their own personal overrides in Settings.
                 </p>
               </div>
               <button
@@ -1223,13 +1223,13 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
                 className="brand-btn min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <Save className="w-4 h-4" />
-                {savingDefaults ? 'Saving to Google Sheet...' : 'Save Global Defaults to Sheet'}
+                {savingDefaults ? 'Saving to Firebase...' : 'Save Global Defaults to Firebase'}
               </button>
             </div>
 
             {currentAppDefaults?.updatedAt && (
               <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                Last Sheet update: {new Date(currentAppDefaults.updatedAt).toLocaleString()}
+                Last Firebase update: {new Date(currentAppDefaults.updatedAt).toLocaleString()}
                 {currentAppDefaults.updatedBy ? ` · by ${currentAppDefaults.updatedBy}` : ''}
               </div>
             )}

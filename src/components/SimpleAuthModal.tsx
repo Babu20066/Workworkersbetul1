@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  Copy,
   Gift,
   Loader2,
   ShieldCheck,
@@ -14,6 +16,7 @@ import {
   getFirebaseStatusSummary,
   saveFirebaseSessionCache,
   signInWithGoogleFirebase,
+  signInWithGoogleRedirectFirebase,
   syncUserToFirestore,
   updateRealtimeStatus,
 } from '../services/firebaseService';
@@ -25,6 +28,7 @@ import {
   clearPendingReferralCode,
   computeValiditySummary,
   getPendingReferralCode,
+  isPrimeAdminEmail,
 } from '../utils/commerceAndProfile';
 import { useFormShieldLock } from '../utils/formShield';
 import type {
@@ -38,7 +42,6 @@ import type {
 } from '../types';
 import { OverlayPortal, OVERLAY_Z } from './OverlayPortal';
 
-const PRIME_ADMIN_EMAIL = 'partebhupendra8989@gmail.com';
 
 interface SimpleAuthModalProps {
   isOpen: boolean;
@@ -85,12 +88,23 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [stageText, setStageText] = useState('Opening Google...');
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
+
+  const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
 
   useFormShieldLock('auth_modal', isOpen);
+
+  const lockedLinkCode = (initialReferralCode || getPendingReferralCode() || '')
+    .trim()
+    .toUpperCase();
+  const isReferralLockedFromLink = Boolean(lockedLinkCode);
 
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
+    setErrorCode(null);
+    setCopiedDomain(false);
     const pending = (initialReferralCode || getPendingReferralCode() || '').trim().toUpperCase();
     if (pending) {
       setReferredByCode(pending);
@@ -128,9 +142,41 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
 
   if (!isOpen) return null;
 
+  const handleRedirectFallback = async () => {
+    if (busy) return;
+    setError(null);
+    setErrorCode(null);
+    setBusy(true);
+    setStageText(isHi ? 'Google पेज खुल रहा है...' : 'Redirecting to Google...');
+    try {
+      await signInWithGoogleRedirectFirebase();
+    } catch (err: unknown) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const msg = err instanceof Error ? err.message : 'Unable to redirect to Google.';
+      setErrorCode(code || null);
+      setError(msg);
+      setBusy(false);
+    }
+  };
+
+  const handleCopyHostname = async () => {
+    if (!currentHostname) return;
+    try {
+      await navigator.clipboard.writeText(currentHostname);
+      setCopiedDomain(true);
+      setTimeout(() => setCopiedDomain(false), 2000);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
   const handleGoogleAuth = async () => {
     if (busy) return;
     setError(null);
+    setErrorCode(null);
 
     const status = getFirebaseStatusSummary();
     if (!status.configured) {
@@ -150,7 +196,7 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
       const email = (googleUser.email || '').trim().toLowerCase();
       const displayName = (googleUser.displayName || email.split('@')[0] || 'Work Workers Member').trim();
       const photoURL = googleUser.photoURL || '';
-      const isPrime = email === PRIME_ADMIN_EMAIL;
+      const isPrime = isPrimeAdminEmail(email);
 
       setStageText(isHi ? 'आपकी प्रोफ़ाइल लोड हो रही है...' : 'Loading your profile...');
       const existing = await fetchUserFromFirestore(uid);
@@ -182,6 +228,7 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         ...(existing.publicProfile || {}),
         uid,
         displayName: authUser.displayName,
+        email,
         role: authUser.isAdmin ? 'admin' : existing.publicProfile?.role || 'user',
         networkIdentity: resolvedIdentity,
         city: existing.publicProfile?.city || '',
@@ -192,13 +239,23 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         isPrimeAdmin: authUser.isPrimeAdmin,
         verificationStatus: existing.publicProfile?.verificationStatus || 'unverified',
         accountStatus: existing.publicProfile?.accountStatus || 'active',
-        isPublic: existing.publicProfile?.isPublic ?? true,
+        isPublic: true,
         ratingAvg: Number(existing.publicProfile?.ratingAvg ?? 0),
         ratingCount: Number(existing.publicProfile?.ratingCount ?? 0),
         completedJobs: Number(existing.publicProfile?.completedJobs ?? 0),
         createdAt: existing.publicProfile?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
+
+      const existingSavedRefCode = (existing.privateUser?.referredByCode || '').trim().toUpperCase();
+      // Referral codes apply ONLY to brand-new users joining for the first time.
+      // Existing accounts keep their original referrer (or none) permanently locked.
+      const isBrandNewAccount = !existing.privateUser;
+      const finalReferredByCode = existingSavedRefCode
+        ? existingSavedRefCode
+        : isBrandNewAccount
+        ? cleanRefCode || undefined
+        : undefined;
 
       const privUser: PrivateUser = {
         ...(existing.privateUser || {}),
@@ -210,7 +267,7 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         isPrimeAdmin: authUser.isPrimeAdmin,
         phone: existing.privateUser?.phone || googleUser.phoneNumber || '',
         fullAddress: existing.privateUser?.fullAddress || '',
-        referredByCode: existing.privateUser?.referredByCode || cleanRefCode || undefined,
+        referredByCode: finalReferredByCode,
         verificationStatus: existing.privateUser?.verificationStatus || 'unverified',
         accountStatus: existing.privateUser?.accountStatus || 'active',
         lastLoginAt: new Date().toISOString(),
@@ -243,7 +300,8 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         privateUser: privUser,
       });
 
-      if (!existing.privateUser && cleanRefCode) {
+      // Always clear pending link code after auth so it cannot leak to a later account
+      if (cleanRefCode || getPendingReferralCode()) {
         clearPendingReferralCode();
       }
 
@@ -255,24 +313,64 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         isNewAccount: !isExistingComplete,
       });
       onClose();
-    } catch (err) {
+    } catch (err: unknown) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
       const msg = err instanceof Error ? err.message : 'Unable to continue with Google.';
-      if (msg.includes('popup-closed-by-user')) {
+      setErrorCode(code || null);
+
+      if (code === 'auth/unauthorized-domain' || msg.includes('auth/unauthorized-domain')) {
         setError(
           isHi
-            ? 'Google विंडो बंद कर दी गई। कृपया दोबारा कोशिश करें।'
-            : 'Google window was closed before finishing. Please try again.'
+            ? `यह डोमेन (${currentHostname}) Firebase में Authorized नहीं है। Firebase Console → Authentication → Settings → Authorized domains में नीचे दिया डोमेन जोड़ें।`
+            : `This domain (${currentHostname}) is not authorized in Firebase yet. Add it in Firebase Console → Authentication → Settings → Authorized domains.`
         );
-      } else if (msg.includes('auth/api-key-not-valid')) {
+      } else if (code === 'auth/operation-not-allowed' || msg.includes('auth/operation-not-allowed')) {
         setError(
-          'Firebase API key is invalid. Please update your Firebase Web App config or reconnect Firebase.'
+          isHi
+            ? 'Firebase Console में Google Sign-In अभी बंद (disabled) है। Authentication → Sign-in method → Google → Enable करें।'
+            : 'Google Sign-In is disabled in Firebase Console. Go to Authentication → Sign-in method → Google → Enable & Save.'
         );
-      } else if (msg.includes('auth/unauthorized-domain')) {
+      } else if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        msg.includes('popup-blocked')
+      ) {
         setError(
-          'This domain is not authorized in Firebase Console → Authentication → Settings → Authorized domains.'
+          isHi
+            ? 'ब्राउज़र ने Google पॉपअप ब्लॉक कर दिया। नीचे "Full-Page Google Login" बटन दबाएँ।'
+            : 'Your browser blocked the Google popup. Use the "Try Full-Page Google Login" button below.'
+        );
+      } else if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        msg.includes('popup-closed-by-user')
+      ) {
+        setError(
+          isHi
+            ? 'Google विंडो बंद हो गई। दोबारा कोशिश करें या नीचे "Try Full-Page Google Login" चुनें।'
+            : 'Google window was closed before finishing. Try again or use "Try Full-Page Google Login".'
+        );
+      } else if (
+        code === 'auth/invalid-api-key' ||
+        code === 'auth/api-key-not-valid' ||
+        msg.includes('auth/api-key-not-valid')
+      ) {
+        setError(
+          isHi
+            ? 'Firebase API Key गलत है। कृपया अपनी Firebase Web App config दोबारा जाँचें।'
+            : 'Firebase API key is invalid. Please verify your Firebase Web App config.'
+        );
+      } else if (code === 'auth/network-request-failed' || msg.includes('network-request-failed')) {
+        setError(
+          isHi
+            ? 'नेटवर्क समस्या के कारण Firebase से कनेक्ट नहीं हो पाया। इंटरनेट जाँचकर फिर कोशिश करें।'
+            : 'Network error connecting to Firebase Auth. Check your connection and try again.'
         );
       } else {
-        setError(msg);
+        setError(code ? `${msg} (${code})` : msg);
       }
     } finally {
       setBusy(false);
@@ -388,9 +486,59 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
             )}
 
             {error && (
-              <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{error}</span>
+              <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="break-words">{error}</span>
+                </div>
+
+                {(errorCode === 'auth/unauthorized-domain' ||
+                  error.includes('not authorized')) &&
+                  currentHostname && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-white/90 dark:bg-slate-900 px-2.5 py-1.5 border border-red-200/80 dark:border-red-900/60">
+                      <code className="font-mono text-[11px] text-slate-900 dark:text-slate-100 truncate">
+                        {currentHostname}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyHostname()}
+                        className="shrink-0 inline-flex items-center gap-1 rounded-md bg-red-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-red-700 cursor-pointer"
+                      >
+                        {copiedDomain ? (
+                          <>
+                            <Check className="w-3 h-3" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            Copy
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                {(errorCode === 'auth/popup-blocked' ||
+                  errorCode === 'auth/popup-closed-by-user' ||
+                  errorCode === 'auth/cancelled-popup-request' ||
+                  errorCode === 'auth/operation-not-supported-in-this-environment' ||
+                  error.includes('popup')) && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleRedirectFallback()}
+                    className="w-full rounded-lg border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 px-3 py-2 text-[11px] font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 cursor-pointer disabled:opacity-50"
+                  >
+                    {isHi ? 'फुल-पेज Google लॉगिन आज़माएँ →' : 'Try Full-Page Google Login →'}
+                  </button>
+                )}
+
+                {firebaseStatus.projectId && (
+                  <p className="text-[10px] text-red-600/80 dark:text-red-400/80 font-mono">
+                    Project: {firebaseStatus.projectId}
+                  </p>
+                )}
               </div>
             )}
 
@@ -435,21 +583,41 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
             {/* Optional Referral Code (collapsed unless present or toggled) */}
             {showReferralInput ? (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-2">
-                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  <Gift className="w-3.5 h-3.5 text-indigo-500" />
-                  {isHi ? 'रेफरल कोड (वैकल्पिक)' : 'Referral Code (Optional)'}
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <Gift className="w-3.5 h-3.5 text-indigo-500" />
+                    {isHi ? 'रेफरल कोड (सिर्फ नए यूज़र के लिए)' : 'Referral Code (New Users Only)'}
+                  </label>
+                  {isReferralLockedFromLink && (
+                    <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300">
+                      {isHi ? 'लिंक से लॉक' : 'Locked from Link'}
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   maxLength={24}
                   disabled={busy}
+                  readOnly={isReferralLockedFromLink}
                   value={referredByCode}
-                  onChange={(e) =>
-                    setReferredByCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
-                  }
+                  onChange={(e) => {
+                    if (isReferralLockedFromLink) return;
+                    setReferredByCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''));
+                  }}
                   placeholder={isHi ? 'इनवाइट कोड डालें' : 'Enter referral code if invited'}
-                  className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono font-bold uppercase text-slate-900 dark:text-white placeholder:font-sans placeholder:font-normal placeholder:normal-case placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                  className={`w-full min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-mono font-bold uppercase focus:outline-none ${
+                    isReferralLockedFromLink
+                      ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 cursor-not-allowed'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white placeholder:font-sans placeholder:font-normal placeholder:normal-case placeholder:text-slate-400 focus:border-blue-500'
+                  }`}
                 />
+                {isReferralLockedFromLink && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isHi
+                      ? 'रेफरल लिंक से कोड अपने आप भर गया है और बदला नहीं जा सकता (3-लेवल ट्री सुरक्षित)।'
+                      : 'Auto-filled from your invite link and permanently locked for the 3-level referral tree.'}
+                  </p>
+                )}
                 {referralPreview?.valid && (
                   <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />

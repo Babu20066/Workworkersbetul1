@@ -36,7 +36,7 @@ import {
 } from '../utils/marketplaceTrust';
 import {
   checkJobApplicationEligibility,
-  evaluateQualificationMatch,
+  evaluateQualificationGate,
 } from '../utils/commerceAndProfile';
 import { buildPhoneActionLinks } from '../utils/mediaAndAudio';
 import { JobStatusBanner } from './JobStatusBanner';
@@ -199,8 +199,12 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
     }
   };
 
-  const qualMatch = evaluateQualificationMatch(job, currentProfile?.qualifications);
-  const requiredQualLabels = qualMatch.requiredLabels;
+  const qualGate = evaluateQualificationGate(
+    job,
+    currentProfile?.qualifications,
+    Boolean(currentProfile?.isAdmin || currentPrivateUser?.isAdmin)
+  );
+  const requiredQualLabels = qualGate.requiredLabels;
   const eligibility = checkJobApplicationEligibility(
     currentProfile,
     currentPrivateUser,
@@ -585,7 +589,7 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
                 <div className="mt-2 rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/25 p-3 space-y-1">
                   <div className="text-xs font-semibold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
                     <GraduationCap className="w-4 h-4 shrink-0" />
-                    Preferred Qualification / Marksheet
+                    Required Qualification / Marksheet
                   </div>
                   {requiredQualLabels.length > 0 && (
                     <div className="text-xs text-slate-700 dark:text-slate-300">
@@ -600,14 +604,18 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
                   {currentUserId && requiredQualLabels.length > 0 && (
                     <div
                       className={`text-[11px] font-semibold pt-0.5 ${
-                        qualMatch.isMatched
+                        qualGate.isApprovedMatch
                           ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-amber-700 dark:text-amber-400'
+                          : qualGate.isPendingMatch
+                            ? 'text-blue-700 dark:text-blue-400'
+                            : 'text-amber-700 dark:text-amber-400'
                       }`}
                     >
-                      {qualMatch.isMatched
-                        ? 'Your saved profile marksheets match this requirement.'
-                        : 'Tip: Add your marksheet or diploma in Profile to boost approval.'}
+                      {qualGate.isApprovedMatch
+                        ? 'Your verified profile qualification matches this job.'
+                        : qualGate.isPendingMatch
+                          ? 'Qualification added (Pending Admin Review) — ready to apply.'
+                          : 'Required: Fill this qualification form on the next step before applying.'}
                     </div>
                   )}
                 </div>

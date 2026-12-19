@@ -108,7 +108,9 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
 
   if (!isOpen || !user) return null;
 
-  const isLockedReferrer = Boolean(privateUser?.referredByCode);
+  const isLockedReferrer = Boolean(
+    (privateUser?.referredByCode || initialReferralCode || '').trim()
+  );
 
   const handlePickSimOrContactPhone = async () => {
     try {
@@ -184,10 +186,12 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
         }),
         uid,
         displayName: cleanName,
+        email: (user.email || publicProfile?.email || '').trim().toLowerCase(),
         networkIdentity: preservedIdentity,
         city: preservedCity,
         skills: preservedSkills,
         avatarUrl: publicProfile?.avatarUrl || user.photoURL || '',
+        isPublic: true,
         isAdmin: Boolean(user.isAdmin || publicProfile?.isAdmin),
         isPrimeAdmin: Boolean(user.isPrimeAdmin || publicProfile?.isPrimeAdmin),
         updatedAt: nowIso,
@@ -329,7 +333,7 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
                 {referredByCode && (
                   <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300">
                     {isLockedReferrer
-                      ? isHi ? 'लागू है' : 'Applied'
+                      ? isHi ? 'लॉक · स्थायी' : 'Locked'
                       : isHi ? 'वैकल्पिक' : 'Optional'}
                   </span>
                 )}
@@ -342,15 +346,16 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
                 maxLength={24}
                 readOnly={isLockedReferrer}
                 value={referredByCode}
-                onChange={(e) =>
+                onChange={(e) => {
+                  if (isLockedReferrer) return;
                   setReferredByCode(
                     e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '')
-                  )
-                }
+                  );
+                }}
                 placeholder={isHi ? 'रेफरल कोड डालें (वैकल्पिक)' : 'Enter referral code (optional)'}
                 className={`w-full min-h-[42px] px-3 py-2 rounded-xl border text-sm font-mono font-extrabold tracking-wider uppercase focus:outline-none ${
                   isLockedReferrer
-                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 cursor-not-allowed'
                     : 'border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-white placeholder:font-sans placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-400 focus:border-indigo-500'
                 }`}
               />

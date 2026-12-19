@@ -70,6 +70,15 @@ interface SubscriptionsReferralsViewProps {
     utrNumber: string;
     receiptImageUrl: string;
   }) => Promise<void>;
+  walletBalance?: number;
+  onPaySubscriptionWithWallet?: (payload: {
+    plan: SubscriptionPlan;
+    originalAmount: number;
+    discountAmount: number;
+    finalAmount: number;
+    couponCodeUsed?: string;
+    referralCodeUsed?: string;
+  }) => Promise<void>;
   onNotify?: (msg: string) => void;
 }
 
@@ -87,6 +96,8 @@ export const SubscriptionsReferralsView: React.FC<SubscriptionsReferralsViewProp
   onOpenWallet,
   onOpenReferrals,
   onSubmitSubscriptionPayment,
+  walletBalance,
+  onPaySubscriptionWithWallet,
   onNotify,
 }) => {
   const [couponInput, setCouponInput] = useState('');
@@ -94,7 +105,6 @@ export const SubscriptionsReferralsView: React.FC<SubscriptionsReferralsViewProp
   const [couponFeedback, setCouponFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
-  const [checkoutRefInput, setCheckoutRefInput] = useState(privateUser?.referredByCode || '');
   const [selectedPlan, setSelectedPlan] = useState<SubscriptionPlan | null>(null);
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | null>(null);
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({});
@@ -166,11 +176,10 @@ export const SubscriptionsReferralsView: React.FC<SubscriptionsReferralsViewProp
     [appShareUrl, permanentReferralCode]
   );
 
-  const effectiveReferralCode = useMemo(() => {
-    const existing = (privateUser?.referredByCode || '').trim().toUpperCase();
-    if (existing) return existing;
-    return checkoutRefInput.trim().toUpperCase();
-  }, [privateUser?.referredByCode, checkoutRefInput]);
+  const effectiveReferralCode = useMemo(
+    () => (privateUser?.referredByCode || '').trim().toUpperCase(),
+    [privateUser?.referredByCode]
+  );
 
   const matchedCheckoutReferrer = useMemo(() => {
     if (!effectiveReferralCode) return null;
@@ -578,8 +587,10 @@ export const SubscriptionsReferralsView: React.FC<SubscriptionsReferralsViewProp
           </div>
 
           {privateUser?.referredByCode ? (
-            <div className="text-xs text-slate-700 dark:text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>Linked Referral Code:</span>
+            <div className="text-xs text-slate-700 dark:text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/25 px-3 py-2.5">
+              <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                Permanently Locked Referrer:
+              </span>
               <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
                 {privateUser.referredByCode}
               </span>
@@ -587,47 +598,23 @@ export const SubscriptionsReferralsView: React.FC<SubscriptionsReferralsViewProp
                 <>
                   <span aria-hidden="true">·</span>
                   <span>
-                    Referrer: <strong>{matchedCheckoutReferrer.publicDisplayName || matchedCheckoutReferrer.displayName}</strong>
+                    Referrer:{' '}
+                    <strong>
+                      {matchedCheckoutReferrer.publicDisplayName ||
+                        matchedCheckoutReferrer.displayName}
+                    </strong>
                   </span>
                 </>
               )}
               <span aria-hidden="true">·</span>
               <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                Both Wallets auto-credited on plan approval
+                3-Level Tree Active (L1 {commerceConfig.referralCommissionPercent}% · L2{' '}
+                {commerceConfig.referralL2Percent}% · L3 {commerceConfig.referralL3Percent}%)
               </span>
             </div>
           ) : (
-            <div className="flex flex-col sm:flex-row gap-2">
-              <div className="relative flex-1">
-                <Users className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  maxLength={32}
-                  value={checkoutRefInput}
-                  onChange={(e) =>
-                    setCheckoutRefInput(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
-                  }
-                  placeholder="Optional: Enter friend's Referral Code (both get Wallet cash)"
-                  className="w-full min-h-[42px] pl-9 pr-3 py-2 text-xs font-mono uppercase rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
-                />
-              </div>
-              {effectiveReferralCode && (
-                <div className="flex items-center text-xs px-2">
-                  {effectiveReferralCode === permanentReferralCode.toUpperCase() ? (
-                    <span className="text-red-600 dark:text-red-400 font-medium">
-                      Cannot use your own code
-                    </span>
-                  ) : matchedCheckoutReferrer ? (
-                    <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                      Verified: {matchedCheckoutReferrer.publicDisplayName || matchedCheckoutReferrer.displayName} ✓
-                    </span>
-                  ) : (
-                    <span className="text-slate-500 dark:text-slate-400">
-                      Code will be verified on approval
-                    </span>
-                  )}
-                </div>
-              )}
+            <div className="text-xs text-slate-600 dark:text-slate-400 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-3 py-2.5">
+              Referral codes are locked at <strong>new account signup</strong> only. Existing accounts cannot add or change a referrer later — share your own link below to build your 3-level team (L1/L2/L3).
             </div>
           )}
         </div>
@@ -1119,6 +1106,26 @@ export const SubscriptionsReferralsView: React.FC<SubscriptionsReferralsViewProp
           planName={selectedPlan.name}
           durationDays={selectedPlan.durationDays}
           commerceConfig={commerceConfig}
+          walletBalance={walletBalance}
+          onPayWithWallet={
+            onPaySubscriptionWithWallet
+              ? async () => {
+                  const pricing = computePlanPricing(selectedPlan);
+                  await onPaySubscriptionWithWallet({
+                    plan: selectedPlan,
+                    originalAmount: pricing.original,
+                    discountAmount: pricing.discount,
+                    finalAmount: pricing.final,
+                    couponCodeUsed: activeDiscountPercent > 0 ? appliedCouponCode : undefined,
+                    referralCodeUsed:
+                      effectiveReferralCode &&
+                      effectiveReferralCode !== permanentReferralCode.toUpperCase()
+                        ? effectiveReferralCode
+                        : undefined,
+                  });
+                }
+              : undefined
+          }
           onSubmitProof={async ({ utrNumber, receiptImageUrl }) => {
             const pricing = computePlanPricing(selectedPlan);
             await onSubmitSubscriptionPayment({

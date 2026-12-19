@@ -213,6 +213,11 @@ export function readDirectReferralFromCurrentUrl(): string {
 export function captureReferralFromUrl(): string | null {
   if (typeof window === 'undefined') return null;
   try {
+    // First-touch lock: if a referral code is already captured for this new visitor,
+    // never overwrite it with a later link click.
+    const existing = getPendingReferralCode();
+    if (existing) return existing;
+
     const ref = extractReferralCodeFromLocation();
     if (ref) {
       try {
@@ -227,7 +232,7 @@ export function captureReferralFromUrl(): string | null {
       }
       return ref;
     }
-    return getPendingReferralCode() || null;
+    return null;
   } catch {
     return null;
   }
@@ -250,13 +255,16 @@ export function getPendingReferralCode(): string {
   return '';
 }
 
-export function setPendingReferralCode(code: string): void {
+export function setPendingReferralCode(code: string, options?: { onlyIfEmpty?: boolean }): void {
   if (typeof window === 'undefined') return;
   const clean = String(code || '')
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9_-]/g, '')
     .slice(0, 32);
+  if (options?.onlyIfEmpty && clean && getPendingReferralCode()) {
+    return;
+  }
   try {
     if (clean) {
       window.sessionStorage.setItem(PENDING_REFERRAL_STORAGE_KEY, clean);
@@ -866,6 +874,148 @@ export function evaluateQualificationMatch(
   };
 }
 
+export interface QualificationGateResult {
+  hasRequirement: boolean;
+  requiredKeys: string[];
+  requiredLabels: string[];
+  matchedRecords: QualificationRecord[];
+  approvedRecords: QualificationRecord[];
+  pendingRecords: QualificationRecord[];
+  rejectedRecords: QualificationRecord[];
+  missingLabels: string[];
+  missingKeys: string[];
+  suggestedLevel: QualificationRecord['level'];
+  canApply: boolean;
+  isApprovedMatch: boolean;
+  isPendingMatch: boolean;
+  reason: string;
+}
+
+const VALID_QUALIFICATION_LEVELS: ReadonlyArray<QualificationRecord['level']> = [
+  '10th',
+  '12th',
+  'iti',
+  'diploma',
+  'graduate',
+  'post_graduate',
+  'certification',
+  'other',
+];
+
+function matchQualificationRecordToReq(
+  record: QualificationRecord,
+  req: string,
+  labelMap: Map<string, string>
+): boolean {
+  const low = req.toLowerCase();
+  const mappedLabel = (labelMap.get(req) || '').toLowerCase();
+  const recLevel = String(record.level || '').toLowerCase();
+  const recTitle = String(record.title || '').toLowerCase();
+  return Boolean(
+    recLevel === low ||
+      recTitle.includes(low) ||
+      (mappedLabel && (mappedLabel === recLevel || recTitle.includes(mappedLabel)))
+  );
+}
+
+/**
+ * Checks if a worker has provided the job's required qualification in their profile.
+ * Missing or rejected-only qualifications block applying until the worker fills & saves the form.
+ * Both Admin-approved and newly submitted (`pending`) matching qualifications unlock applying.
+ */
+export function evaluateQualificationGate(
+  job: Pick<Job, 'requiredQualifications' | 'qualificationNote'>,
+  qualifications?: QualificationRecord[] | null,
+  isAdmin = false
+): QualificationGateResult {
+  const reqs = (job.requiredQualifications || []).map((r) => r.trim()).filter(Boolean);
+  if (reqs.length === 0 || isAdmin) {
+    const labelMap = new Map(JOB_QUALIFICATION_PRESETS.map((p) => [p.value, p.label]));
+    return {
+      hasRequirement: reqs.length > 0,
+      requiredKeys: reqs,
+      requiredLabels: reqs.map((r) => labelMap.get(r) || r),
+      matchedRecords: [],
+      approvedRecords: [],
+      pendingRecords: [],
+      rejectedRecords: [],
+      missingLabels: [],
+      missingKeys: [],
+      suggestedLevel: '10th',
+      canApply: true,
+      isApprovedMatch: reqs.length > 0,
+      isPendingMatch: false,
+      reason: '',
+    };
+  }
+
+  const labelMap = new Map(JOB_QUALIFICATION_PRESETS.map((p) => [p.value, p.label]));
+  const requiredLabels = reqs.map((r) => labelMap.get(r) || r);
+  const allRecords = Array.isArray(qualifications) ? qualifications.filter(Boolean) : [];
+
+  const approvedRecords: QualificationRecord[] = [];
+  const pendingRecords: QualificationRecord[] = [];
+  const rejectedRecords: QualificationRecord[] = [];
+  const missingKeys: string[] = [];
+  const missingLabels: string[] = [];
+
+  for (const req of reqs) {
+    const matching = allRecords.filter((q) => matchQualificationRecordToReq(q, req, labelMap));
+    const approved = matching.filter((q) => q.status === 'approved');
+    const pending = matching.filter((q) => !q.status || q.status === 'pending');
+    const rejected = matching.filter((q) => q.status === 'rejected');
+
+    for (const r of approved) {
+      if (!approvedRecords.some((x) => x.id === r.id)) approvedRecords.push(r);
+    }
+    for (const r of pending) {
+      if (!pendingRecords.some((x) => x.id === r.id)) pendingRecords.push(r);
+    }
+    for (const r of rejected) {
+      if (!rejectedRecords.some((x) => x.id === r.id)) rejectedRecords.push(r);
+    }
+
+    if (approved.length === 0 && pending.length === 0) {
+      missingKeys.push(req);
+      missingLabels.push(labelMap.get(req) || req);
+    }
+  }
+
+  const matchedRecords = [...approvedRecords, ...pendingRecords];
+  const canApply = matchedRecords.length > 0;
+  const firstMissingKey = (missingKeys[0] || reqs[0] || '10th').toLowerCase();
+  const suggestedLevel: QualificationRecord['level'] = VALID_QUALIFICATION_LEVELS.includes(
+    firstMissingKey as QualificationRecord['level']
+  )
+    ? (firstMissingKey as QualificationRecord['level'])
+    : 'other';
+
+  let reason = '';
+  if (!canApply) {
+    reason =
+      rejectedRecords.length > 0
+        ? `Your previous qualification for ${requiredLabels.join(' / ')} was rejected. Please update and submit your qualification details below before applying.`
+        : `This job requires ${requiredLabels.join(' / ')}. Fill out your qualification details below to unlock applying for this job.`;
+  }
+
+  return {
+    hasRequirement: true,
+    requiredKeys: reqs,
+    requiredLabels,
+    matchedRecords,
+    approvedRecords,
+    pendingRecords,
+    rejectedRecords,
+    missingLabels,
+    missingKeys,
+    suggestedLevel,
+    canApply,
+    isApprovedMatch: approvedRecords.length > 0,
+    isPendingMatch: approvedRecords.length === 0 && pendingRecords.length > 0,
+    reason,
+  };
+}
+
 export interface SubscriptionAccessEvaluation {
   allowed: boolean;
   locked: boolean;
@@ -1090,6 +1240,9 @@ export function hasVerifiedAadhaarKyc(
     const hasAadhaarDoc = Boolean(
       privateUser.idType === 'aadhaar' ||
         (privateUser.aadhaarMasked && privateUser.aadhaarMasked.trim().length > 0) ||
+        (privateUser.aadhaarFrontUrl && privateUser.aadhaarFrontUrl.trim().length > 0) ||
+        (privateUser.aadhaarFrontFileId && privateUser.aadhaarFrontFileId.trim().length > 0) ||
+        (privateUser.aadhaarBackUrl && privateUser.aadhaarBackUrl.trim().length > 0) ||
         (Array.isArray(privateUser.kycDocuments) &&
           privateUser.kycDocuments.some((d) => d && d.docType === 'aadhaar'))
     );
@@ -1097,6 +1250,114 @@ export function hasVerifiedAadhaarKyc(
   }
 
   return true;
+}
+
+export interface EmployerAadhaarCheckResult {
+  allowed: boolean;
+  status: VerificationStatus;
+  hasAadhaarDoc: boolean;
+  title: string;
+  description: string;
+  ctaLabel: string;
+}
+
+/**
+ * Strict Admin-approved Aadhaar verification check for employers posting jobs.
+ * Admins bypass this gate; regular members must have `verificationStatus === 'verified'`
+ * AND an Aadhaar document/number on record (unless `privateUser` has not finished loading yet).
+ */
+export function checkEmployerJobPostAadhaar(
+  profile?: Partial<PublicProfile> | null,
+  privateUser?: Partial<PrivateUser> | null
+): EmployerAadhaarCheckResult {
+  if (
+    profile?.isAdmin ||
+    privateUser?.isAdmin ||
+    profile?.isPrimeAdmin ||
+    privateUser?.isPrimeAdmin ||
+    isPrimeAdminEmail(privateUser?.email)
+  ) {
+    return {
+      allowed: true,
+      status: 'verified',
+      hasAadhaarDoc: true,
+      title: '',
+      description: '',
+      ctaLabel: '',
+    };
+  }
+
+  const status: VerificationStatus = (privateUser?.verificationStatus ||
+    profile?.verificationStatus ||
+    'unverified') as VerificationStatus;
+  const hasAadhaarDoc = privateUser
+    ? Boolean(
+        privateUser.idType === 'aadhaar' ||
+          (privateUser.aadhaarMasked && privateUser.aadhaarMasked.trim().length > 0) ||
+          (privateUser.aadhaarFrontUrl && privateUser.aadhaarFrontUrl.trim().length > 0) ||
+          (privateUser.aadhaarFrontFileId && privateUser.aadhaarFrontFileId.trim().length > 0) ||
+          (privateUser.aadhaarBackUrl && privateUser.aadhaarBackUrl.trim().length > 0) ||
+          (Array.isArray(privateUser.kycDocuments) &&
+            privateUser.kycDocuments.some((d) => d && d.docType === 'aadhaar'))
+      )
+    : false;
+
+  const allowed = Boolean(status === 'verified' && privateUser && hasAadhaarDoc);
+  if (allowed) {
+    return {
+      allowed: true,
+      status: 'verified',
+      hasAadhaarDoc: true,
+      title: '',
+      description: '',
+      ctaLabel: '',
+    };
+  }
+
+  if (status === 'pending') {
+    return {
+      allowed: false,
+      status,
+      hasAadhaarDoc,
+      title: 'Aadhaar Verification Pending Admin Approval',
+      description:
+        'Job posters must have their Aadhaar verified and approved by Admin before posting any job. Your KYC documents are currently under review.',
+      ctaLabel: 'View Aadhaar Status',
+    };
+  }
+  if (status === 'rejected') {
+    return {
+      allowed: false,
+      status,
+      hasAadhaarDoc,
+      title: 'Aadhaar Re-Verification Required',
+      description: `Your previous Aadhaar KYC was rejected${
+        privateUser?.verificationNote ? `: "${privateUser.verificationNote}"` : ''
+      }. Upload clear Aadhaar Front & Back images and get Admin approval before posting a job.`,
+      ctaLabel: 'Re-upload Aadhaar KYC',
+    };
+  }
+  if (status === 'verified' && !hasAadhaarDoc) {
+    return {
+      allowed: false,
+      status,
+      hasAadhaarDoc: false,
+      title: 'Admin-Approved Aadhaar Mandatory to Post Jobs',
+      description:
+        'Your account does not have an Aadhaar document verified by Admin yet. Submit your 12-digit Aadhaar (Front & Back) in KYC Vault and get Admin approval to post jobs.',
+      ctaLabel: 'Add Aadhaar KYC Now',
+    };
+  }
+
+  return {
+    allowed: false,
+    status,
+    hasAadhaarDoc: false,
+    title: 'Aadhaar Verification Required to Post Jobs',
+    description:
+      'Every job poster must have proper Aadhaar verification approved by Admin before publishing a job listing. Submit your Aadhaar in KYC Vault to get approved.',
+    ctaLabel: 'Verify Aadhaar Now',
+  };
 }
 
 export function checkJobApplicationEligibility(

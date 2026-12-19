@@ -127,6 +127,7 @@ import { PWAInstallPanel } from './PWAControls';
 import { ThemeStageBanner } from './ThemeStageBanner';
 
 interface SettingsViewProps {
+  mode?: 'profile' | 'settings';
   activeSection: SettingsSection;
   onSelectSection: (section: SettingsSection) => void;
   uid: string | null;
@@ -490,6 +491,7 @@ const SettingsRow: React.FC<SettingsRowProps> = ({
 );
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  mode = 'settings',
   activeSection,
   onSelectSection,
   uid,
@@ -692,9 +694,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     pushStatus === 'granted',
   ].filter(Boolean).length;
 
-  // Desktop master-detail defaults to 'profile' when menu is selected; mobile shows the grouped list when 'menu'
+  const isProfileMode = mode === 'profile';
+
+  // Desktop master-detail defaults to 'profile' in Profile hub and 'appearance' in Settings hub
   const desktopDetailSection: Exclude<SettingsSection, 'menu'> =
-    activeSection === 'menu' ? 'profile' : activeSection;
+    activeSection === 'menu' ? (isProfileMode ? 'profile' : 'appearance') : activeSection;
 
   const openControllerOnTab = (tab: AppControllerTab) => {
     setControllerInitialTab(tab);
@@ -1010,7 +1014,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Default Startup Page &amp; Explore Map
                 </div>
                 <span className="text-[11px] font-mono text-slate-500">
-                  Sheet Default: {START_TAB_OPTIONS.find((s) => s.key === appDefaults.defaultStartTab)?.label || 'Explore Jobs'}
+                  Firebase Default: {START_TAB_OPTIONS.find((s) => s.key === appDefaults.defaultStartTab)?.label || 'Explore Jobs'}
                 </span>
               </div>
 
@@ -1047,7 +1051,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Default Explore Map Mode
                   </span>
                   <span className="text-[11px] font-mono text-slate-500">
-                    Sheet Default: {MAP_VIEW_OPTIONS.find((m) => m.key === appDefaults.defaultMapView)?.label || 'Map (Default)'}
+                    Firebase Default: {MAP_VIEW_OPTIONS.find((m) => m.key === appDefaults.defaultMapView)?.label || 'Map (Default)'}
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1124,7 +1128,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       case 'appearance':
         return (
           <div className="space-y-4">
-            {/* Sheet Default vs Personal Override Status + Live Preview */}
+            {/* Firebase Default vs Personal Override Status + Live Preview */}
             <div className="glass-3d-card rounded-2xl density-pad space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="min-w-0">
@@ -1133,7 +1137,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <span>
                       {hasCustomAppearance
                         ? 'Your Personal Display Setup'
-                        : `Using App Controller Sheet Default (${appDefaults.dpiScale} DPI)`}
+                        : `Using Firebase Default (${appDefaults.dpiScale} DPI)`}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -1147,7 +1151,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="btn-3d-surface min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    Reset to Sheet Defaults ({appDefaults.dpiScale} DPI)
+                    Reset to Firebase Defaults ({appDefaults.dpiScale} DPI)
                   </button>
                 )}
               </div>
@@ -1178,7 +1182,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Display Size / App DPI Scale
                 </div>
                 <span className="text-[11px] font-mono text-slate-500">
-                  Sheet Default: {appDefaults.dpiScale} DPI
+                  Firebase Default: {appDefaults.dpiScale} DPI
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -1207,7 +1211,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                       <div className="mt-1">
                         <div className="text-xs font-bold leading-tight">
-                          {isSheetDefault ? `${opt.badge} · Sheet` : opt.badge}
+                          {isSheetDefault ? `${opt.badge} · Firebase` : opt.badge}
                         </div>
                         <div className="text-[10px] opacity-75 leading-snug mt-0.5 line-clamp-2">
                           {opt.description}
@@ -1255,7 +1259,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   App Text Style (Global Typography)
                 </div>
                 <span className="text-[11px] font-mono text-slate-500">
-                  Sheet: {TEXT_STYLE_OPTIONS.find((t) => t.key === appDefaults.textStyle)?.label}
+                  Firebase: {TEXT_STYLE_OPTIONS.find((t) => t.key === appDefaults.textStyle)?.label}
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1385,7 +1389,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Bottom Navigation 3D Style (6 Views)
                 </div>
                 <span className="text-[11px] font-mono text-slate-500">
-                  Sheet: {BOTTOM_NAV_STYLE_OPTIONS.find((o) => o.key === appDefaults.bottomNavStyle)?.label}
+                  Firebase: {BOTTOM_NAV_STYLE_OPTIONS.find((o) => o.key === appDefaults.bottomNavStyle)?.label}
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
@@ -1418,7 +1422,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Top Header Bar 3D Style (5 Views)
                 </div>
                 <span className="text-[11px] font-mono text-slate-500">
-                  Sheet: {HEADER_STYLE_OPTIONS.find((o) => o.key === appDefaults.headerStyle)?.label}
+                  Firebase: {HEADER_STYLE_OPTIONS.find((o) => o.key === appDefaults.headerStyle)?.label}
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
@@ -1451,7 +1455,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Slide Menu &amp; Sidebar 3D Style (5 Views)
                 </div>
                 <span className="text-[11px] font-mono text-slate-500">
-                  Sheet: {SIDEBAR_STYLE_OPTIONS.find((o) => o.key === appDefaults.sidebarStyle)?.label}
+                  Firebase: {SIDEBAR_STYLE_OPTIONS.find((o) => o.key === appDefaults.sidebarStyle)?.label}
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -1826,8 +1830,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     items: MenuItemDef[];
   }
 
-  const menuGroups: MenuGroupDef[] = isAdmin
-    ? [
+  const menuGroups: MenuGroupDef[] = [];
+
+  if (isProfileMode) {
+    if (isAdmin) {
+      menuGroups.push(
         {
           id: 'account',
           title: 'Admin Profile & Identity',
@@ -1897,9 +1904,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onClick: () => openControllerOnTab('commerce'),
             },
           ],
-        },
-      ]
-    : [
+        }
+      );
+    } else {
+      menuGroups.push(
         {
           id: 'account',
           title: 'Account & Identity',
@@ -2046,151 +2054,153 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onClick: () => onSelectSection('work_prefs'),
             },
           ],
-        },
-      ];
-
-  menuGroups.push(
-    {
-      id: 'appearance',
-      title: 'Appearance, Language & Alerts',
-      items: [
-        {
-          id: 'appearance',
-          icon: <Palette className="w-4 h-4" />,
-          title: 'DPI Scale, Themes & Text Style',
-          subtitle: `${activeTextStyleMeta.label} · ${activeCardStyleMeta.label} · ${
-            activeAccentMeta.label.split(' ')[0]
-          }`,
-          value: `${dpiScale} DPI`,
-          active: activeSection === 'appearance',
-          keywords: 'appearance theme dark light color accent dpi scale font text style card layout density',
-          onClick: () => onSelectSection('appearance'),
-        },
-        {
-          id: 'language',
-          icon: <Globe className="w-4 h-4" />,
-          title: 'Language / भाषा',
-          subtitle: 'English, हिन्दी, Hinglish, मराठी, Español, العربية',
-          value: currentLangLabel,
-          active: activeSection === 'language',
-          keywords: 'language bhasha hindi hinglish english marathi translation',
-          onClick: () => onSelectSection('language'),
-        },
-        {
-          id: 'notifications',
-          icon: <Bell className="w-4 h-4" />,
-          title: 'Notifications, Sound & Comfort',
-          subtitle: `Chime ${notifSoundEnabled ? 'On' : 'Muted'} · ${
-            reducedMotion ? 'Reduced motion' : 'Smooth motion'
-          }`,
-          value: pushStatus === 'granted' ? 'Push On' : notifSoundEnabled ? 'Sound On' : 'Muted',
-          active: activeSection === 'notifications',
-          keywords: 'notifications push alerts sound chime quiet hours vibration haptic comfort motion',
-          onClick: () => onSelectSection('notifications'),
-        },
-      ],
-    },
-    {
-      id: 'system',
-      title: 'Data, Privacy & System',
-      items: [
-        {
-          id: 'offline',
-          icon: <CloudUpload className="w-4 h-4" />,
-          title: 'Offline Cache & Sync Queue',
-          subtitle: 'IndexedDB cache, delta sync summary, queued uploads & Force Resync',
-          value:
-            queuedTasksCount > 0 ? `${queuedTasksCount} Queued` : isOnline ? 'Synced' : 'Offline',
-          active: activeSection === 'offline',
-          keywords: 'offline cache sync queue indexeddb clear cache force resync delta storage backup',
-          onClick: () => onSelectSection('offline'),
-        },
-        {
-          id: 'privacy',
-          icon: <ShieldCheck className="w-4 h-4" />,
-          title: 'Privacy, Escrow Policy & Data Export',
-          subtitle: 'Escrow protection guide, safety rules & JSON account export',
-          active: activeSection === 'privacy',
-          keywords: 'privacy escrow policy safety security data export json download account',
-          onClick: () => onSelectSection('privacy'),
-        },
-        {
-          id: 'install',
-          icon: isInstallable ? (
-            <Download className="w-4 h-4" />
-          ) : (
-            <Smartphone className="w-4 h-4" />
-          ),
-          title: 'Install Work Workers App',
-          subtitle: 'Install standalone app on Android, Desktop, or iOS',
-          value: isInstalled ? 'Installed' : 'Install',
-          active: activeSection === 'install',
-          keywords: 'install pwa app download android ios desktop shortcut home screen',
-          onClick: () => onSelectSection('install'),
-        },
-        ...(isAdmin || controllerUnlocked
-          ? [
-              {
-                id: 'permissions',
-                icon: <SlidersHorizontal className="w-4 h-4" />,
-                title: 'Permissions & Connections',
-                subtitle: 'Server URL health, GPS, push & sign-in session check',
-                value: `${activePermissionsCount}/4`,
-                locked: !controllerUnlocked,
-                active: activeSection === 'permissions',
-                keywords: 'permissions gps location server connection session diagnostics',
-                onClick: () => onSelectSection('permissions'),
-              },
-              {
-                id: 'google_storage',
-                icon: <Database className="w-4 h-4" />,
-                title: 'Server, Sheets & Drive Storage',
-                subtitle: 'Apps Script endpoint, Sheet backups, Drive cleanup & Maps keys',
-                value: appsScriptConnected ? 'Live' : 'Setup',
-                locked: !controllerUnlocked,
-                active: activeSection === 'google_storage',
-                keywords: 'server apps script url google sheets drive storage api keys maps backup cleanup',
-                onClick: () => onSelectSection('google_storage'),
-              },
-              {
-                id: 'controller',
-                icon: <KeyRound className="w-4 h-4" />,
-                title: 'App Controller (PIN & Global Defaults)',
-                subtitle: '6-digit PIN security, global UI defaults & admin registry',
-                value: controllerUnlocked ? 'Unlocked' : 'PIN',
-                locked: !controllerUnlocked,
-                active: activeSection === 'controller' && controllerInitialTab !== 'commerce',
-                keywords: 'controller pin global defaults admin registry security unlock system',
-                onClick: () => openControllerOnTab('controls'),
-              },
-            ]
-          : []),
-        ...(isAdmin
-          ? [
-              {
-                id: 'admin',
-                icon: <Shield className="w-4 h-4" />,
-                title: 'Admin Control Dashboard',
-                subtitle: 'Verify KYC, approve UPI payments, moderate jobs & disputes',
-                value: 'Admin',
-                keywords: 'admin dashboard approve payments kyc moderate jobs disputes members',
-                onClick: () => onNavigateView('admin'),
-              },
-            ]
-          : []),
-        {
-          id: 'about_developer',
-          icon: <Code2 className="w-4 h-4 text-blue-600 dark:text-sky-400" />,
-          title: 'About Developer & Studio',
-          subtitle: 'Bhupendra Parte · Circuit Developer Studio',
-          value: 'Studio',
-          active: activeSection === 'about_developer',
-          keywords: 'about developer studio bhupendra parte circuit support contact',
-          onClick: () => onSelectSection('about_developer'),
-        },
-      ],
+        }
+      );
     }
-  );
+  } else {
+    menuGroups.push(
+      {
+        id: 'appearance',
+        title: 'Appearance, Language & Alerts',
+        items: [
+          {
+            id: 'appearance',
+            icon: <Palette className="w-4 h-4" />,
+            title: 'DPI Scale, Themes & Text Style',
+            subtitle: `${activeTextStyleMeta.label} · ${activeCardStyleMeta.label} · ${
+              activeAccentMeta.label.split(' ')[0]
+            }`,
+            value: `${dpiScale} DPI`,
+            active: desktopDetailSection === 'appearance' && activeSection !== 'menu',
+            keywords: 'appearance theme dark light color accent dpi scale font text style card layout density',
+            onClick: () => onSelectSection('appearance'),
+          },
+          {
+            id: 'language',
+            icon: <Globe className="w-4 h-4" />,
+            title: 'Language / भाषा',
+            subtitle: 'English, हिन्दी, Hinglish, मराठी, Español, العربية',
+            value: currentLangLabel,
+            active: activeSection === 'language',
+            keywords: 'language bhasha hindi hinglish english marathi translation',
+            onClick: () => onSelectSection('language'),
+          },
+          {
+            id: 'notifications',
+            icon: <Bell className="w-4 h-4" />,
+            title: 'Notifications, Sound & Comfort',
+            subtitle: `Chime ${notifSoundEnabled ? 'On' : 'Muted'} · ${
+              reducedMotion ? 'Reduced motion' : 'Smooth motion'
+            }`,
+            value: pushStatus === 'granted' ? 'Push On' : notifSoundEnabled ? 'Sound On' : 'Muted',
+            active: activeSection === 'notifications',
+            keywords: 'notifications push alerts sound chime quiet hours vibration haptic comfort motion',
+            onClick: () => onSelectSection('notifications'),
+          },
+        ],
+      },
+      {
+        id: 'system',
+        title: 'Data, Privacy & System',
+        items: [
+          {
+            id: 'offline',
+            icon: <CloudUpload className="w-4 h-4" />,
+            title: 'Offline Cache & Sync Queue',
+            subtitle: 'IndexedDB cache, delta sync summary, queued uploads & Force Resync',
+            value:
+              queuedTasksCount > 0 ? `${queuedTasksCount} Queued` : isOnline ? 'Synced' : 'Offline',
+            active: activeSection === 'offline',
+            keywords: 'offline cache sync queue indexeddb clear cache force resync delta storage backup',
+            onClick: () => onSelectSection('offline'),
+          },
+          {
+            id: 'privacy',
+            icon: <ShieldCheck className="w-4 h-4" />,
+            title: 'Privacy, Escrow Policy & Data Export',
+            subtitle: 'Escrow protection guide, safety rules & JSON account export',
+            active: activeSection === 'privacy',
+            keywords: 'privacy escrow policy safety security data export json download account',
+            onClick: () => onSelectSection('privacy'),
+          },
+          {
+            id: 'install',
+            icon: isInstallable ? (
+              <Download className="w-4 h-4" />
+            ) : (
+              <Smartphone className="w-4 h-4" />
+            ),
+            title: 'Install Work Workers App',
+            subtitle: 'Install standalone app on Android, Desktop, or iOS',
+            value: isInstalled ? 'Installed' : 'Install',
+            active: activeSection === 'install',
+            keywords: 'install pwa app download android ios desktop shortcut home screen',
+            onClick: () => onSelectSection('install'),
+          },
+          ...(isAdmin || controllerUnlocked
+            ? [
+                {
+                  id: 'permissions',
+                  icon: <SlidersHorizontal className="w-4 h-4" />,
+                  title: 'Permissions & Connections',
+                  subtitle: 'Server URL health, GPS, push & sign-in session check',
+                  value: `${activePermissionsCount}/4`,
+                  locked: !controllerUnlocked,
+                  active: activeSection === 'permissions',
+                  keywords: 'permissions gps location server connection session diagnostics',
+                  onClick: () => onSelectSection('permissions'),
+                },
+                {
+                  id: 'google_storage',
+                  icon: <Database className="w-4 h-4" />,
+                  title: 'Server, Sheets & Drive Storage',
+                  subtitle: 'Apps Script endpoint, Sheet backups, Drive cleanup & Maps keys',
+                  value: appsScriptConnected ? 'Live' : 'Setup',
+                  locked: !controllerUnlocked,
+                  active: activeSection === 'google_storage',
+                  keywords: 'server apps script url google sheets drive storage api keys maps backup cleanup',
+                  onClick: () => onSelectSection('google_storage'),
+                },
+                {
+                  id: 'controller',
+                  icon: <KeyRound className="w-4 h-4" />,
+                  title: 'App Controller (PIN & Global Defaults)',
+                  subtitle: '6-digit PIN security, global UI defaults & admin registry',
+                  value: controllerUnlocked ? 'Unlocked' : 'PIN',
+                  locked: !controllerUnlocked,
+                  active: activeSection === 'controller' && controllerInitialTab !== 'commerce',
+                  keywords: 'controller pin global defaults admin registry security unlock system',
+                  onClick: () => openControllerOnTab('controls'),
+                },
+              ]
+            : []),
+          ...(isAdmin
+            ? [
+                {
+                  id: 'admin',
+                  icon: <Shield className="w-4 h-4" />,
+                  title: 'Admin Control Dashboard',
+                  subtitle: 'Verify KYC, approve UPI payments, moderate jobs & disputes',
+                  value: 'Admin',
+                  keywords: 'admin dashboard approve payments kyc moderate jobs disputes members',
+                  onClick: () => onNavigateView('admin'),
+                },
+              ]
+            : []),
+          {
+            id: 'about_developer',
+            icon: <Code2 className="w-4 h-4 text-blue-600 dark:text-sky-400" />,
+            title: 'About Developer & Studio',
+            subtitle: 'Bhupendra Parte · Circuit Developer Studio',
+            value: 'Studio',
+            active: activeSection === 'about_developer',
+            keywords: 'about developer studio bhupendra parte circuit support contact',
+            onClick: () => onSelectSection('about_developer'),
+          },
+        ],
+      }
+    );
+  }
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const filteredGroups = normalizedSearch
@@ -2209,8 +2219,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const renderMenu = () => (
     <div className="space-y-4">
-      {/* Top Native Profile Card */}
-      {uid ? (
+      {/* Top Native Profile Card (shown in Profile workspace only) */}
+      {isProfileMode && (uid ? (
         <button
           type="button"
           onClick={() => onSelectSection('profile')}
@@ -2295,17 +2305,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Continue with Google
           </button>
         </div>
-      )}
+      ))}
 
-      {/* Quick Settings Search Bar */}
+      {/* Quick Search Bar */}
       <div className="relative">
         <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           type="search"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search settings, plans, KYC, UPI, privacy..."
-          aria-label="Search settings"
+          placeholder={
+            isProfileMode
+              ? 'Search profile, KYC, plans, wallet, saved jobs...'
+              : 'Search theme, DPI, language, alerts, cache, privacy...'
+          }
+          aria-label={isProfileMode ? 'Search profile options' : 'Search settings'}
           className="w-full min-h-[44px] pl-10 pr-10 py-2.5 text-sm rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-300 dark:focus:ring-slate-700"
         />
         {searchQuery && (
@@ -2361,7 +2375,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {uid && !normalizedSearch && (
+      {isProfileMode && uid && !normalizedSearch && (
         <button
           type="button"
           onClick={onSignOut}
@@ -2378,22 +2392,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     <div className="space-y-4">
       {activeSection !== 'about_developer' && (
         <ThemeStageBanner
-          variant="settings"
-          icon={<SlidersHorizontal className="w-4 h-4 text-sky-300 shrink-0" />}
-          title="Studio Preferences & Account Workspace"
-          subtitle="Manage your public profile, KYC verification, appearance themes, 3D graphics depth, and offline sync controls."
+          variant={isProfileMode ? 'network' : 'settings'}
+          icon={
+            isProfileMode ? (
+              <User className="w-4 h-4 text-sky-300 shrink-0" />
+            ) : (
+              <SlidersHorizontal className="w-4 h-4 text-sky-300 shrink-0" />
+            )
+          }
+          title={isProfileMode ? 'My Profile & Account Workspace' : 'App Settings & System Controls'}
+          subtitle={
+            isProfileMode
+              ? 'Manage your account identity, KYC verification, ratings, membership plans, wallet, referrals, and work discovery preferences.'
+              : 'Customize appearance themes, 3D graphics depth, language, notifications, privacy, and offline sync controls.'
+          }
           metrics={
-            <>
-              <span className="capitalize text-amber-300 font-semibold">
-                {themeMode} Mode
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="capitalize">{accentTheme} Accent</span>
-              <span aria-hidden="true">·</span>
-              <span className="capitalize">{cardStyle} Cards</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono">{dpiScale} DPI</span>
-            </>
+            isProfileMode ? (
+              <>
+                <span className="capitalize text-amber-300 font-semibold">
+                  {publicProfile?.verificationStatus || 'Unverified'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{publicProfile?.city || 'Set city'}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono">{membershipSummary.value}</span>
+              </>
+            ) : (
+              <>
+                <span className="capitalize text-amber-300 font-semibold">
+                  {themeMode} Mode
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="capitalize">{accentTheme} Accent</span>
+                <span aria-hidden="true">·</span>
+                <span className="capitalize">{cardStyle} Cards</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono">{dpiScale} DPI</span>
+              </>
+            )
           }
         />
       )}
@@ -2420,6 +2456,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <ChevronLeft className="w-4 h-4" />
                   {activeSection === 'controller' || CONTROLLER_LOCKED_SECTIONS.has(activeSection)
                     ? 'About Developer'
+                    : isProfileMode
+                    ? 'Profile'
                     : 'Settings'}
                 </button>
                 <div className="min-w-0">

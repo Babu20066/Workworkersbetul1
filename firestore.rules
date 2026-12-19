@@ -60,18 +60,27 @@ service cloud.firestore {
         (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 32));
     }
 
+    function isOwnPublicEmail(data) {
+      return !('email' in data) ||
+        data.email == '' ||
+        ('email' in request.auth.token &&
+          request.auth.token.email is string &&
+          data.email.lower() == request.auth.token.email.lower());
+    }
+
     function isValidUserPublic(data, userId) {
       return data.keys().hasAll([
           'uid', 'displayName', 'role', 'networkIdentity', 'availableForWork',
           'verificationStatus', 'accountStatus', 'isPublic'
         ]) &&
         data.keys().hasOnly([
-          'uid', 'displayName', 'businessName', 'role', 'networkIdentity', 'city',
+          'uid', 'displayName', 'email', 'businessName', 'role', 'networkIdentity', 'city',
           'skills', 'avatarUrl', 'availableForWork', 'verificationStatus',
           'accountStatus', 'isPublic', 'ratingAvg', 'ratingCount', 'completedJobs', 'updatedAt'
         ]) &&
         data.uid == userId &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
         (!('businessName' in data) || (data.businessName is string && data.businessName.size() <= 120)) &&
         data.role in ['user', 'admin'] &&
         data.networkIdentity in ['worker', 'employee', 'shop_owner', 'contractor', 'freelancer'] &&
@@ -88,7 +97,9 @@ service cloud.firestore {
       return data.keys().hasAll(['jobId', 'senderUid', 'senderName', 'recipientUid', 'text', 'read', 'createdAt']) &&
         data.keys().hasOnly([
           'jobId', 'jobTitle', 'senderUid', 'senderName', 'recipientUid',
-          'recipientName', 'participants', 'text', 'read', 'createdAt', 'expiresAt'
+          'recipientName', 'participants', 'text', 'read', 'createdAt', 'expiresAt',
+          'deliveredAt', 'readAt', 'editedAt', 'editCount',
+          'replyToId', 'replyToText', 'replyToSenderUid', 'replyToSenderName'
         ]) &&
         data.jobId is string && data.jobId.size() >= 1 && data.jobId.size() <= 128 &&
         (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 160)) &&
@@ -99,24 +110,51 @@ service cloud.firestore {
         (!('participants' in data) || (data.participants is list && data.participants.size() == 2 && request.auth.uid in data.participants)) &&
         data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
         data.read is bool &&
-        (!('expiresAt' in data) || data.expiresAt is number || data.expiresAt is timestamp);
+        (!('expiresAt' in data) || data.expiresAt is number || data.expiresAt is timestamp) &&
+        (!('deliveredAt' in data) || data.deliveredAt is timestamp || data.deliveredAt is number || data.deliveredAt is string) &&
+        (!('readAt' in data) || data.readAt is timestamp || data.readAt is number || data.readAt is string) &&
+        (!('editedAt' in data) || data.editedAt is timestamp || data.editedAt is number || data.editedAt is string) &&
+        (!('editCount' in data) || (data.editCount is number && data.editCount >= 0 && data.editCount <= 20)) &&
+        (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128)) &&
+        (!('replyToText' in data) || (data.replyToText is string && data.replyToText.size() <= 240)) &&
+        (!('replyToSenderUid' in data) || (data.replyToSenderUid is string && data.replyToSenderUid.size() <= 128)) &&
+        (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 80));
     }
 
     function isValidNotification(data) {
       return data.keys().hasAll(['userId', 'senderUid', 'title', 'message', 'type', 'read', 'createdAt']) &&
         data.keys().hasOnly([
-          'userId', 'senderUid', 'title', 'message', 'type', 'read',
-          'jobId', 'targetView', 'createdAt', 'expiresAt'
+          'userId', 'senderUid', 'senderName', 'title', 'message', 'type', 'read',
+          'jobId', 'jobTitle', 'targetView', 'createdAt', 'expiresAt'
         ]) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.senderUid == request.auth.uid &&
+        (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 80)) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
         data.type is string && data.type.size() <= 40 &&
         data.read is bool &&
         (!('jobId' in data) || (data.jobId is string && data.jobId.size() <= 128)) &&
+        (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 160)) &&
         (!('targetView' in data) || (data.targetView is string && data.targetView.size() <= 64)) &&
         (!('expiresAt' in data) || data.expiresAt is number || data.expiresAt is timestamp);
+    }
+
+    function isValidPushSubscription(data, userId) {
+      return data.keys().hasAll(['uid', 'enabled', 'permission']) &&
+        data.keys().hasOnly([
+          'uid', 'enabled', 'permission', 'mode', 'deviceLabel',
+          'webPushEndpoint', 'p256dh', 'authKey', 'preferences', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        data.enabled is bool &&
+        data.permission is string && data.permission.size() <= 24 &&
+        (!('mode' in data) || data.mode in ['hybrid', 'firebase', 'vapid', 'off']) &&
+        (!('deviceLabel' in data) || (data.deviceLabel is string && data.deviceLabel.size() <= 80)) &&
+        (!('webPushEndpoint' in data) || (data.webPushEndpoint is string && data.webPushEndpoint.size() <= 1000)) &&
+        (!('p256dh' in data) || (data.p256dh is string && data.p256dh.size() <= 200)) &&
+        (!('authKey' in data) || (data.authKey is string && data.authKey.size() <= 100)) &&
+        (!('preferences' in data) || data.preferences is map);
     }
 
     function isValidJobOtp(data) {
@@ -178,6 +216,68 @@ service cloud.firestore {
         data.isPublic is bool;
     }
 
+    function isValidApplication(data, appId) {
+      return data.keys().hasAll(['id', 'jobId', 'employerId', 'workerId', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'jobId', 'jobTitle', 'employerId', 'workerId', 'workerName',
+          'workerVerified', 'workerPhone', 'note', 'eta', 'status',
+          'otpVerified', 'extra', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == appId &&
+        data.jobId is string && data.jobId.size() >= 1 && data.jobId.size() <= 128 &&
+        data.employerId is string && data.employerId.size() >= 1 && data.employerId.size() <= 128 &&
+        data.workerId is string && data.workerId.size() >= 1 && data.workerId.size() <= 128 &&
+        (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 160)) &&
+        (!('workerName' in data) || (data.workerName is string && data.workerName.size() <= 100)) &&
+        (!('workerVerified' in data) || data.workerVerified is bool) &&
+        (!('workerPhone' in data) || (data.workerPhone is string && data.workerPhone.size() <= 32)) &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 1000)) &&
+        (!('eta' in data) || (data.eta is string && data.eta.size() <= 80)) &&
+        (!('otpVerified' in data) || data.otpVerified is bool) &&
+        data.status in ['pending', 'hired', 'accepted', 'rejected', 'withdrawn', 'completed', 'disputed'];
+    }
+
+    function isValidReview(data, reviewId) {
+      return data.keys().hasAll(['id', 'jobId', 'reviewerId', 'targetUid', 'rating', 'comment', 'isPublic']) &&
+        data.keys().hasOnly([
+          'id', 'jobId', 'jobTitle', 'reviewerId', 'reviewerName', 'targetUid',
+          'targetName', 'rating', 'tags', 'comment', 'isPublic', 'extra', 'createdAt'
+        ]) &&
+        data.id == reviewId &&
+        data.jobId is string && data.jobId.size() >= 1 && data.jobId.size() <= 128 &&
+        (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 160)) &&
+        data.reviewerId == request.auth.uid &&
+        (!('reviewerName' in data) || (data.reviewerName is string && data.reviewerName.size() <= 100)) &&
+        data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+        (!('targetName' in data) || (data.targetName is string && data.targetName.size() <= 100)) &&
+        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 10)) &&
+        data.comment is string && data.comment.size() >= 1 && data.comment.size() <= 1000 &&
+        data.isPublic is bool;
+    }
+
+    function isValidWalletPayment(data, paymentId) {
+      return data.keys().hasAll(['id', 'payerUid', 'recipientUid', 'purpose', 'amount', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'payerUid', 'payerName', 'recipientUid', 'recipientName',
+          'purpose', 'amount', 'status', 'reference', 'planId', 'planName',
+          'jobId', 'note', 'createdAt'
+        ]) &&
+        data.id == paymentId &&
+        data.payerUid == request.auth.uid &&
+        (!('payerName' in data) || (data.payerName is string && data.payerName.size() <= 100)) &&
+        data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+        (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() <= 100)) &&
+        data.purpose in ['subscription', 'job_escrow', 'direct_payment', 'wallet_topup'] &&
+        data.amount is number && data.amount > 0 && data.amount <= 500000 &&
+        data.status in ['pending', 'completed', 'refunded', 'failed'] &&
+        (!('reference' in data) || (data.reference is string && data.reference.size() <= 80)) &&
+        (!('planId' in data) || (data.planId is string && data.planId.size() <= 80)) &&
+        (!('planName' in data) || (data.planName is string && data.planName.size() <= 120)) &&
+        (!('jobId' in data) || (data.jobId is string && data.jobId.size() <= 128)) &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 400));
+    }
+
     // ── Collection Rules ──────────────────────────────────────────────────
 
     // Connectivity probe doc (read-only)
@@ -208,6 +308,11 @@ service cloud.firestore {
           incoming().role == existing().role &&
           incoming().verificationStatus == existing().verificationStatus &&
           incoming().accountStatus == existing().accountStatus &&
+          (
+            !('referredByCode' in existing()) ||
+            existing().referredByCode == '' ||
+            incoming().referredByCode == existing().referredByCode
+          ) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'networkIdentity', 'phone', 'fullAddress', 'referredByCode', 'lastLoginAt', 'updatedAt'
           ]))
@@ -215,24 +320,26 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // Public marketplace profiles (no PII)
+    // Public marketplace profiles (signed-in read; includes owner's Google email per app requirement)
     match /users_public/{userId} {
       allow get: if isValidId(userId) && isSignedIn();
       allow list: if isSignedIn();
       allow create: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
         isValidUserPublic(incoming(), userId) &&
+        isOwnPublicEmail(incoming()) &&
         (incoming().role == 'user' || isPrimeAdmin()) &&
         incoming().verificationStatus == 'unverified' &&
         incoming().accountStatus == 'active';
       allow update: if isValidId(userId) && isValidUserPublic(incoming(), userId) && (
         isAdmin() ||
         (isOwner(userId) && isVerifiedUser() &&
+          isOwnPublicEmail(incoming()) &&
           incoming().uid == existing().uid &&
           incoming().role == existing().role &&
           incoming().verificationStatus == existing().verificationStatus &&
           incoming().accountStatus == existing().accountStatus &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'displayName', 'businessName', 'networkIdentity', 'city',
+            'displayName', 'email', 'businessName', 'networkIdentity', 'city',
             'skills', 'avatarUrl', 'availableForWork', 'isPublic', 'updatedAt'
           ]))
       );
@@ -267,10 +374,24 @@ service cloud.firestore {
       allow create: if isValidId(chatId) && isVerifiedUser() &&
         isValidJobChat(incoming()) &&
         incoming().createdAt == request.time;
-      allow update: if isValidId(chatId) && isVerifiedUser() &&
-        existing().recipientUid == request.auth.uid &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
-        incoming().read is bool;
+      allow update: if isValidId(chatId) && isVerifiedUser() && (
+        (
+          existing().recipientUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'deliveredAt']) &&
+          incoming().read is bool &&
+          (!('deliveredAt' in incoming()) || incoming().deliveredAt is timestamp || incoming().deliveredAt is number || incoming().deliveredAt is string) &&
+          (!('readAt' in incoming()) || incoming().readAt is timestamp || incoming().readAt is number || incoming().readAt is string)
+        ) ||
+        (
+          existing().senderUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt', 'editCount']) &&
+          incoming().text is string && incoming().text.size() >= 1 && incoming().text.size() <= 1000 &&
+          (!('editedAt' in incoming()) || incoming().editedAt is timestamp || incoming().editedAt is number || incoming().editedAt is string) &&
+          (!('editCount' in incoming()) || (incoming().editCount is number && incoming().editCount >= 1 && incoming().editCount <= 20)) &&
+          existing().createdAt is timestamp &&
+          request.time <= existing().createdAt + duration.value(5, 'm')
+        )
+      );
       allow delete: if isAdmin() || (
         isVerifiedUser() && (
           existing().senderUid == request.auth.uid ||
@@ -332,6 +453,88 @@ service cloud.firestore {
         incoming().verified == true &&
         incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'verifiedAt']) &&
         incoming().verifiedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // Owner-only Firebase push notification registration & alert preferences
+    match /push_subscriptions/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
+        isValidPushSubscription(incoming(), userId);
+      allow update: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
+        isValidPushSubscription(incoming(), userId);
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Real-time job applications (worker, employer, and admin)
+    match /applications/{appId} {
+      allow get: if isValidId(appId) && isSignedIn() && (
+        existing().workerId == request.auth.uid ||
+        existing().employerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.workerId == request.auth.uid ||
+        resource.data.employerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(appId) && isVerifiedUser() &&
+        isValidApplication(incoming(), appId) &&
+        incoming().workerId == request.auth.uid &&
+        incoming().status == 'pending';
+      allow update: if isValidId(appId) && isVerifiedUser() &&
+        isValidApplication(incoming(), appId) &&
+        incoming().workerId == existing().workerId &&
+        incoming().employerId == existing().employerId &&
+        incoming().jobId == existing().jobId && (
+          isAdmin() ||
+          existing().employerId == request.auth.uid ||
+          (existing().workerId == request.auth.uid && incoming().status == 'withdrawn')
+        );
+      allow delete: if isValidId(appId) && isVerifiedUser() && (
+        existing().workerId == request.auth.uid || isAdmin()
+      );
+    }
+
+    // Mutual job reviews & ratings (public read for signed-in members; immutable author create)
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && (existing().isPublic == true || isSignedIn());
+      allow list: if resource.data.isPublic == true || isSignedIn();
+      allow create: if isValidId(reviewId) && isVerifiedUser() &&
+        isValidReview(incoming(), reviewId);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Optional direct wallet payment records (payer, recipient, and admin)
+    match /wallet_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && (
+        existing().payerUid == request.auth.uid ||
+        existing().recipientUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.payerUid == request.auth.uid ||
+        resource.data.recipientUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(paymentId) && isVerifiedUser() &&
+        isValidWalletPayment(incoming(), paymentId);
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Global app default view & appearance settings (public read for all users/guests; Admin-only writes)
+    match /app_settings/{settingId} {
+      allow get, list: if true;
+      allow create, update: if isValidId(settingId) && isAdmin() &&
+        incoming().keys().hasOnly([
+          'dpiScale', 'themeMode', 'accentTheme', 'textStyle', 'cardStyle',
+          'layoutDensity', 'bottomNavStyle', 'headerStyle', 'sidebarStyle',
+          'defaultStartTab', 'defaultMapView', 'reducedMotion',
+          'tactileFeedback', 'notifSoundEnabled', 'updatedBy', 'updatedAt'
+        ]);
       allow delete: if isAdmin();
     }
   }

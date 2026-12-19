@@ -11,6 +11,7 @@ import {
   HardHat,
   History,
   Laptop,
+  Mail,
   MessageSquare,
   Search,
   Send,
@@ -216,7 +217,7 @@ export const NetworkView: React.FC<NetworkViewProps> = ({
       if (search.trim()) {
         const q = search.toLowerCase();
         const identityLabel = getNetworkIdentityLabel(effectiveIdentity);
-        const hay = `${getPublicDisplayName(p)} ${p.displayName} ${identityLabel} ${p.businessName || ''} ${p.city || ''} ${(p.skills || []).join(' ')}`.toLowerCase();
+        const hay = `${getPublicDisplayName(p)} ${p.displayName} ${p.email || ''} ${identityLabel} ${p.businessName || ''} ${p.city || ''} ${(p.skills || []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -704,6 +705,12 @@ export const NetworkView: React.FC<NetworkViewProps> = ({
                         {member.businessName ? `${member.businessName} · ` : ''}
                         {member.city || 'Local'}
                       </div>
+                      {member.email && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1 min-w-0">
+                          <Mail className="w-3 h-3 shrink-0 text-slate-400" />
+                          <span className="truncate">{member.email}</span>
+                        </div>
+                      )}
                       <div className="text-xs text-slate-500 mt-1 flex items-center gap-1.5 flex-wrap">
                         <span
                           className={`inline-flex items-center gap-1.5 font-bold ${identityTheme.text}`}

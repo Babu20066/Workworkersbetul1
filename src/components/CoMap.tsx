@@ -42,7 +42,7 @@ import {
   resolveDefaultMapCamera,
   spreadOverlappingPinCoords,
 } from '../utils/mapPinStyles';
-import type { SearchAreaFocus } from '../utils/areaSearchAndStep';
+import { radiusKmToZoom, type SearchAreaFocus } from '../utils/areaSearchAndStep';
 
 export type CoMapStyle = 'street' | 'satellite' | 'clean';
 
@@ -67,6 +67,8 @@ interface CoMapProps {
   onClearSearchArea?: () => void;
   topPeekMode?: boolean;
   showFloatingGps?: boolean;
+  activeRadiusKm?: number;
+  highlightCategory?: JobCategory | null;
 }
 
 function getTileConfig(style: CoMapStyle, isDark: boolean) {
@@ -148,6 +150,8 @@ function createWageMarkerIcon(params: {
   isSelected: boolean;
   isEscrowFunded: boolean;
   isVerifiedEmployer: boolean;
+  isDimmed?: boolean;
+  isGroupHighlighted?: boolean;
 }) {
   const visual = resolveCategoryPinVisual({
     category: params.category,
@@ -162,8 +166,13 @@ function createWageMarkerIcon(params: {
   el.style.flexDirection = 'column';
   el.style.alignItems = 'center';
   el.style.justifyContent = 'center';
-  el.style.transform = params.isSelected ? 'translate(-50%, -100%) scale(1.1)' : 'translate(-50%, -100%) scale(1)';
-  el.style.transition = 'transform 140ms ease';
+  el.style.transform = params.isSelected
+    ? 'translate(-50%, -100%) scale(1.12)'
+    : params.isGroupHighlighted
+    ? 'translate(-50%, -100%) scale(1.06)'
+    : 'translate(-50%, -100%) scale(1)';
+  el.style.opacity = params.isDimmed ? '0.68' : '1';
+  el.style.transition = 'transform 140ms ease, opacity 140ms ease';
 
   const card = document.createElement('div');
   card.style.display = 'inline-flex';
@@ -334,6 +343,8 @@ export const CoMap: React.FC<CoMapProps> = ({
   onClearSearchArea,
   topPeekMode = false,
   showFloatingGps = true,
+  activeRadiusKm = 0,
+  highlightCategory = null,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -422,9 +433,8 @@ export const CoMap: React.FC<CoMapProps> = ({
 
       const points: [number, number][] = mappedJobs.map((j) => [j.lat, j.lng]);
       if (searchAreaFocus && points.length === 0) {
-        const r = searchAreaFocus.radiusKm || 5;
-        const z = r <= 3 ? 14 : r <= 10 ? 13 : 12;
-        map.setView([searchAreaFocus.lat, searchAreaFocus.lng], z, { animate: false });
+        const r = searchAreaFocus.radiusKm || activeRadiusKm || 5;
+        map.setView([searchAreaFocus.lat, searchAreaFocus.lng], radiusKmToZoom(r), { animate: false });
         return;
       }
       if (userCoords && points.length === 0) {
@@ -472,7 +482,13 @@ export const CoMap: React.FC<CoMapProps> = ({
     const initialPlan = searchAreaFocus
       ? {
           center: { lat: searchAreaFocus.lat, lng: searchAreaFocus.lng },
-          zoom: searchAreaFocus.radiusKm && searchAreaFocus.radiusKm <= 3 ? 14 : 13,
+          zoom: radiusKmToZoom(
+            searchAreaFocus.radiusKm && searchAreaFocus.radiusKm > 0
+              ? searchAreaFocus.radiusKm
+              : activeRadiusKm > 0
+              ? activeRadiusKm
+              : 5
+          ),
         }
       : resolveDefaultMapCamera({
           userCoords,
@@ -565,10 +581,9 @@ export const CoMap: React.FC<CoMapProps> = ({
       const areaKey = `${searchAreaFocus.lat.toFixed(4)},${searchAreaFocus.lng.toFixed(4)}:${searchAreaFocus.radiusKm || 0}:${areaFocusTick}`;
       if (lastAreaKeyRef.current !== areaKey) {
         lastAreaKeyRef.current = areaKey;
-        const r = searchAreaFocus.radiusKm || 5;
-        const zoom = r <= 3 ? 14 : r <= 10 ? 13 : 12;
+        const r = searchAreaFocus.radiusKm || activeRadiusKm || 5;
         map.stop();
-        map.setView([searchAreaFocus.lat, searchAreaFocus.lng], zoom, { animate: false });
+        map.setView([searchAreaFocus.lat, searchAreaFocus.lng], radiusKmToZoom(r), { animate: false });
       }
       return;
     }
@@ -601,20 +616,25 @@ export const CoMap: React.FC<CoMapProps> = ({
     if (!layer || !isMapAlive(mapRef.current)) return;
     layer.clearLayers();
 
+    const effectiveRingKm =
+      activeRadiusKm > 0
+        ? activeRadiusKm
+        : searchAreaFocus?.radiusKm && searchAreaFocus.radiusKm > 0
+        ? searchAreaFocus.radiusKm
+        : 0;
+
     if (searchAreaFocus) {
-      const radiusMeters =
-        searchAreaFocus.radiusKm && searchAreaFocus.radiusKm > 0
-          ? Math.min(searchAreaFocus.radiusKm * 1000, 30000)
-          : 5000;
-      L.circle([searchAreaFocus.lat, searchAreaFocus.lng], {
-        radius: radiusMeters,
-        color: '#D97706',
-        weight: 2,
-        dashArray: '6 5',
-        fillColor: '#F59E0B',
-        fillOpacity: 0.1,
-        interactive: false,
-      }).addTo(layer);
+      if (effectiveRingKm > 0) {
+        L.circle([searchAreaFocus.lat, searchAreaFocus.lng], {
+          radius: Math.min(effectiveRingKm * 1000, 100000),
+          color: '#D97706',
+          weight: 2,
+          dashArray: '6 5',
+          fillColor: '#F59E0B',
+          fillOpacity: 0.1,
+          interactive: false,
+        }).addTo(layer);
+      }
 
       L.marker([searchAreaFocus.lat, searchAreaFocus.lng], {
         icon: createSearchAreaIcon(searchAreaFocus.label),
@@ -624,6 +644,17 @@ export const CoMap: React.FC<CoMapProps> = ({
     }
 
     if (userCoords) {
+      if (!searchAreaFocus && effectiveRingKm > 0) {
+        L.circle([userCoords.lat, userCoords.lng], {
+          radius: Math.min(effectiveRingKm * 1000, 100000),
+          color: '#2563EB',
+          weight: 2,
+          dashArray: '6 5',
+          fillColor: '#3B82F6',
+          fillOpacity: 0.06,
+          interactive: false,
+        }).addTo(layer);
+      }
       L.marker([userCoords.lat, userCoords.lng], {
         icon: createUserLocationIcon(),
         interactive: false,
@@ -637,6 +668,7 @@ export const CoMap: React.FC<CoMapProps> = ({
       const customCat =
         job.customCategory ||
         (typeof job.extra?.customCategory === 'string' ? job.extra.customCategory : '');
+      const matchesHighlight = !highlightCategory || job.category === highlightCategory;
       const marker = L.marker([displayLat, displayLng], {
         icon: createWageMarkerIcon({
           labelText: wage.primary,
@@ -646,8 +678,10 @@ export const CoMap: React.FC<CoMapProps> = ({
           isSelected,
           isEscrowFunded: job.escrowStatus === 'funded',
           isVerifiedEmployer: Boolean(job.employerVerified),
+          isDimmed: Boolean(highlightCategory && !matchesHighlight && !isSelected),
+          isGroupHighlighted: Boolean(highlightCategory && matchesHighlight && !isSelected),
         }),
-        zIndexOffset: isSelected ? 650 : job.employerVerified ? 280 : 100,
+        zIndexOffset: isSelected ? 650 : highlightCategory && matchesHighlight ? 420 : job.employerVerified ? 280 : 100,
       });
       marker.on('click', () => {
         updatePreviewJobId(job.id);
@@ -663,6 +697,8 @@ export const CoMap: React.FC<CoMapProps> = ({
     selectedJobId,
     userCoords,
     searchAreaFocus,
+    activeRadiusKm,
+    highlightCategory,
     isDark,
     updatePreviewJobId,
     isMapAlive,
@@ -737,7 +773,7 @@ export const CoMap: React.FC<CoMapProps> = ({
           </span>
           <span className="font-mono tabular-nums text-[11px] truncate">
             {mappedJobs.length} {mappedJobs.length === 1 ? 'pin' : 'pins'}
-            {searchAreaFocus ? '' : userCoords ? ' · Live Location' : ''}
+            {activeRadiusKm > 0 ? ` · ${activeRadiusKm} km range` : searchAreaFocus ? '' : userCoords ? ' · Live Location' : ''}
           </span>
           {searchAreaFocus && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold max-w-[180px]">

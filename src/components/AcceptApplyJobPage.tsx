@@ -25,17 +25,20 @@ import {
   type PlatformCommerceConfig,
   type PrivateUser,
   type PublicProfile,
+  type QualificationLevel,
+  type QualificationRecord,
 } from '../types';
 import {
   checkJobApplicationEligibility,
-  evaluateQualificationMatch,
+  evaluateQualificationGate,
   getApprovedQualifications,
   getPublicDisplayName,
+  QUALIFICATION_LEVEL_OPTIONS,
 } from '../utils/commerceAndProfile';
 import { formatJobWage } from '../utils/geo';
 import { QUICK_APPLY_PRESETS } from '../utils/marketplaceTrust';
 import { normalizeIndianPhoneDigits, validateIndianPhone } from '../utils/validation';
-import { generateJobApplyOtp, verifyJobApplyOtp } from '../services/firebaseService';
+import { generateJobApplyOtp, verifyJobApplyOtpAsync } from '../services/firebaseService';
 
 interface AcceptApplyJobPageProps {
   job: Job | null;
@@ -51,6 +54,7 @@ interface AcceptApplyJobPageProps {
   onOpenMyWork: () => void;
   onOpenKyc?: () => void;
   onOpenSubscriptions?: () => void;
+  onSaveQualifications?: (nextQualifications: QualificationRecord[]) => Promise<void>;
   onApplyJob: (
     job: Job,
     note: string,
@@ -73,6 +77,7 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
   onOpenMyWork,
   onOpenKyc,
   onOpenSubscriptions,
+  onSaveQualifications,
   onApplyJob,
 }) => {
   const [note, setNote] = useState(QUICK_APPLY_PRESETS[0].note);
@@ -89,6 +94,15 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
   const [otpError, setOtpError] = useState<string | null>(null);
   const [otpResendIn, setOtpResendIn] = useState(0);
   const [submittedOk, setSubmittedOk] = useState(false);
+  const [qLevel, setQLevel] = useState<QualificationLevel>('10th');
+  const [qTitle, setQTitle] = useState('');
+  const [qInstitute, setQInstitute] = useState('');
+  const [qRollNumber, setQRollNumber] = useState('');
+  const [qPassingYear, setQPassingYear] = useState('');
+  const [qGrade, setQGrade] = useState('');
+  const [qError, setQError] = useState<string | null>(null);
+  const [savingQual, setSavingQual] = useState(false);
+  const [qualSavedJustNow, setQualSavedJustNow] = useState(false);
   const lastJobIdRef = useRef<string | null>(null);
 
   useFormShieldLock('accept_apply_job', Boolean(job && !existingApplication && !submittedOk));
@@ -113,6 +127,16 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
       setOtpInput('');
       setOtpError(null);
       setGeneratedOtp('');
+      setQualSavedJustNow(false);
+      setQError(null);
+      if (job) {
+        const initGate = evaluateQualificationGate(
+          job,
+          myPublicProfile?.qualifications,
+          Boolean(myPublicProfile?.isAdmin || myPrivateUser?.isAdmin)
+        );
+        setQLevel(initGate.suggestedLevel);
+      }
     } else if (!phoneDigits) {
       const fallback = normalizeIndianPhoneDigits(
         myPrivateUser?.phone || myPublicProfile?.socialWhatsApp || ''
@@ -156,13 +180,86 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
 
   const wage = formatJobWage(job);
   const isOwnJob = Boolean(currentUserId && job.employerId === currentUserId);
-  const qualMatch = evaluateQualificationMatch(job, myPublicProfile?.qualifications);
+  const isAdminUser = Boolean(
+    myPublicProfile?.isAdmin ||
+      myPrivateUser?.isAdmin ||
+      myPublicProfile?.isPrimeAdmin ||
+      myPrivateUser?.isPrimeAdmin
+  );
+  const qualGate = evaluateQualificationGate(
+    job,
+    myPublicProfile?.qualifications,
+    isAdminUser
+  );
   const approvedQualCount = getApprovedQualifications(myPublicProfile?.qualifications).length;
   const eligibility = checkJobApplicationEligibility(
     myPublicProfile,
     myPrivateUser,
     commerceConfig
   );
+
+  const handleSaveInlineQualification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setQError(null);
+    if (!currentUserId) {
+      onRequireAuth();
+      return;
+    }
+    const levelMeta = QUALIFICATION_LEVEL_OPTIONS.find((o) => o.value === qLevel);
+    const titleVal = qTitle.trim() || levelMeta?.label || 'Qualification';
+    if (!qInstitute.trim()) {
+      setQError('Please enter your Board, School, College, or Institute name.');
+      return;
+    }
+    if (!qRollNumber.trim()) {
+      setQError('Please enter your Roll Number / Registration Number.');
+      return;
+    }
+    if (!/^\d{4}$/.test(qPassingYear.trim())) {
+      setQError('Enter a valid 4-digit Passing Year (e.g., 2022).');
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const record: QualificationRecord = {
+      id: `qual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      level: qLevel,
+      title: titleVal,
+      institute: qInstitute.trim(),
+      rollNumber: qRollNumber.trim().toUpperCase(),
+      passingYear: qPassingYear.trim(),
+      gradeOrPercent: qGrade.trim() || undefined,
+      addedAt: now,
+      status: 'pending',
+      submittedAt: now,
+    };
+    const existing = Array.isArray(myPublicProfile?.qualifications)
+      ? myPublicProfile.qualifications
+      : [];
+    const nextList = [record, ...existing];
+
+    if (!onSaveQualifications) {
+      onOpenAddQualifications();
+      return;
+    }
+
+    setSavingQual(true);
+    try {
+      await onSaveQualifications(nextList);
+      setQTitle('');
+      setQInstitute('');
+      setQRollNumber('');
+      setQPassingYear('');
+      setQGrade('');
+      setQualSavedJustNow(true);
+    } catch (err) {
+      setQError(
+        err instanceof Error ? err.message : 'Unable to save qualification right now.'
+      );
+    } finally {
+      setSavingQual(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -176,6 +273,11 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
 
     if (!eligibility.eligible) {
       setSubmitError(eligibility.reason);
+      return;
+    }
+
+    if (qualGate.hasRequirement && !qualGate.canApply) {
+      setSubmitError(qualGate.reason);
       return;
     }
 
@@ -201,7 +303,7 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
       setOtpError('Enter the 4-digit verification OTP first.');
       return;
     }
-    const isValidOtp = verifyJobApplyOtp(job?.id || 'job', phoneDigits, cleanOtp);
+    const isValidOtp = await verifyJobApplyOtpAsync(job?.id || 'job', phoneDigits, cleanOtp);
     if (!isValidOtp && cleanOtp !== generatedOtp) {
       setOtpError(`Incorrect OTP. Check the 4-digit OTP shown for +91 ${phoneDigits}.`);
       return;
@@ -306,44 +408,49 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
         </p>
 
         {/* Required Qualification Banner (if employer requested any) */}
-        {qualMatch.hasRequirement && (
+        {qualGate.hasRequirement && (
           <div
             className={`rounded-xl border p-3.5 space-y-2 ${
-              currentUserId && qualMatch.isMatched
+              currentUserId && qualGate.isApprovedMatch
                 ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/25'
-                : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/25'
+                : currentUserId && qualGate.isPendingMatch
+                  ? 'border-blue-200 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/25'
+                  : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/25'
             }`}
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                 <GraduationCap className="w-4 h-4 brand-text" />
-                Employer Requested Qualification: {qualMatch.requiredLabels.join(', ')}
+                Required Qualification: {qualGate.requiredLabels.join(' / ')}
               </div>
               {currentUserId && (
                 <span
                   className={`text-[11px] font-bold ${
-                    qualMatch.isMatched
+                    qualGate.isApprovedMatch
                       ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-amber-700 dark:text-amber-400'
+                      : qualGate.isPendingMatch
+                        ? 'text-blue-700 dark:text-blue-400'
+                        : 'text-amber-700 dark:text-amber-400'
                   }`}
                 >
-                  {qualMatch.isMatched
-                    ? `Matched (${qualMatch.matchedRecords.length} record${qualMatch.matchedRecords.length === 1 ? '' : 's'})`
-                    : 'Not yet added to your profile'}
+                  {qualGate.isApprovedMatch
+                    ? `Verified & Matched (${qualGate.approvedRecords.length})`
+                    : qualGate.isPendingMatch
+                      ? 'Added (Pending Admin Review)'
+                      : qualGate.rejectedRecords.length > 0
+                        ? 'Rejected — Re-submit below'
+                        : 'Required — Fill form below'}
                 </span>
               )}
             </div>
             {job.qualificationNote && (
               <p className="text-xs text-slate-600 dark:text-slate-300">{job.qualificationNote}</p>
             )}
-            {currentUserId && !qualMatch.isMatched && (
-              <button
-                type="button"
-                onClick={onOpenAddQualifications}
-                className="text-xs font-semibold brand-text hover:underline inline-flex items-center gap-1"
-              >
-                Add your marksheet / diploma in Profile →
-              </button>
+            {qualSavedJustNow && qualGate.canApply && (
+              <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                Qualification saved to your profile! You can now apply for this job below.
+              </p>
             )}
           </div>
         )}
@@ -510,6 +617,149 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
             )}
           </div>
         </div>
+      ) : qualGate.hasRequirement && !qualGate.canApply ? (
+        <form
+          onSubmit={handleSaveInlineQualification}
+          data-testid="apply-qualification-gate-form"
+          className="rounded-2xl border-2 border-amber-300 dark:border-amber-800/80 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4"
+        >
+          <div className="flex items-start gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <GraduationCap className="w-5 h-5" />
+            </div>
+            <div className="space-y-1 min-w-0">
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                Add Required Qualification to Apply
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {qualGate.reason}
+              </p>
+              {qualGate.rejectedRecords[0]?.rejectionReason && (
+                <p className="text-[11px] font-semibold text-red-600 dark:text-red-400">
+                  Admin note: {qualGate.rejectedRecords[0].rejectionReason}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Qualification Level *
+              </label>
+              <select
+                value={qLevel}
+                onChange={(e) => setQLevel(e.target.value as QualificationLevel)}
+                className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              >
+                {QUALIFICATION_LEVEL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Trade / Stream / Title (Optional)
+              </label>
+              <input
+                type="text"
+                maxLength={80}
+                value={qTitle}
+                onChange={(e) => setQTitle(e.target.value)}
+                placeholder="e.g., Electrician, Science, B.Com"
+                className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Board / School / College / Institute *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={120}
+                value={qInstitute}
+                onChange={(e) => setQInstitute(e.target.value)}
+                placeholder="e.g., MP Board / Govt ITI Betul"
+                className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Roll Number / Reg. No. *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={40}
+                value={qRollNumber}
+                onChange={(e) => setQRollNumber(e.target.value)}
+                placeholder="e.g., 12345678"
+                className="w-full min-h-[42px] px-3 py-2 text-sm font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Passing Year *
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  maxLength={4}
+                  value={qPassingYear}
+                  onChange={(e) => setQPassingYear(e.target.value.replace(/\D+/g, '').slice(0, 4))}
+                  placeholder="2022"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Grade / %
+                </label>
+                <input
+                  type="text"
+                  maxLength={20}
+                  value={qGrade}
+                  onChange={(e) => setQGrade(e.target.value)}
+                  placeholder="72%"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+            </div>
+          </div>
+
+          {qError && (
+            <div className="rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              {qError}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={onOpenAddQualifications}
+              className="text-xs font-semibold brand-text hover:underline"
+            >
+              Upload Marksheet in Full Profile →
+            </button>
+            <button
+              type="submit"
+              disabled={savingQual}
+              className="btn-3d-royal min-h-[44px] px-6 py-2.5 rounded-xl text-sm font-bold disabled:opacity-50"
+            >
+              {savingQual ? 'Saving Qualification...' : 'Save Qualification & Unlock Apply'}
+            </button>
+          </div>
+        </form>
       ) : (
         <form
           onSubmit={handleSubmit}

@@ -26,6 +26,7 @@
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "maxLength": 160 },
         "businessName": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["user", "admin"] },
         "networkIdentity": { "type": "string", "enum": ["worker", "employee", "shop_owner", "contractor", "freelancer"] },
@@ -68,16 +69,36 @@
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 80 },
         "title": { "type": "string", "minLength": 1, "maxLength": 120 },
         "message": { "type": "string", "minLength": 1, "maxLength": 500 },
         "type": { "type": "string", "maxLength": 40 },
         "read": { "type": "boolean" },
         "jobId": { "type": "string", "maxLength": 128 },
+        "jobTitle": { "type": "string", "maxLength": 160 },
         "targetView": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "expiresAt": { "type": "number" }
       },
       "required": ["userId", "senderUid", "title", "message", "type", "read", "createdAt"]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Owner-only Firebase push notification registration and device alert preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "permission": { "type": "string", "maxLength": 24 },
+        "mode": { "type": "string", "enum": ["hybrid", "firebase", "vapid", "off"] },
+        "deviceLabel": { "type": "string", "maxLength": 80 },
+        "webPushEndpoint": { "type": "string", "maxLength": 1000 },
+        "p256dh": { "type": "string", "maxLength": 200 },
+        "authKey": { "type": "string", "maxLength": 100 },
+        "preferences": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "enabled", "permission"]
     },
     "JobOtp": {
       "title": "JobOtp",
@@ -132,6 +153,70 @@
         "isPublic": { "type": "boolean" }
       },
       "required": ["id", "employerId", "title", "status", "isPublic"]
+    },
+    "Application": {
+      "title": "Application",
+      "description": "Job applications stored in Firebase Firestore for real-time worker-employer workflow.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jobTitle": { "type": "string", "maxLength": 160 },
+        "employerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workerName": { "type": "string", "maxLength": 100 },
+        "workerVerified": { "type": "boolean" },
+        "workerPhone": { "type": "string", "maxLength": 32 },
+        "note": { "type": "string", "maxLength": 1000 },
+        "eta": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["pending", "hired", "accepted", "rejected", "withdrawn", "completed", "disputed"] },
+        "otpVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "jobId", "employerId", "workerId", "status"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Mutual post-job ratings and written reviews stored in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jobTitle": { "type": "string", "maxLength": 160 },
+        "reviewerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reviewerName": { "type": "string", "maxLength": 100 },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetName": { "type": "string", "maxLength": 100 },
+        "rating": { "type": "number" },
+        "tags": { "type": "array" },
+        "comment": { "type": "string", "maxLength": 1000 },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "jobId", "reviewerId", "targetUid", "rating", "comment", "isPublic"]
+    },
+    "WalletPayment": {
+      "title": "WalletPayment",
+      "description": "Optional direct wallet payment records stored in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "payerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "payerName": { "type": "string", "maxLength": 100 },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 100 },
+        "purpose": { "type": "string", "enum": ["subscription", "job_escrow", "direct_payment", "wallet_topup"] },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "completed", "refunded", "failed"] },
+        "reference": { "type": "string", "maxLength": 80 },
+        "planId": { "type": "string", "maxLength": 80 },
+        "planName": { "type": "string", "maxLength": 120 },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "payerUid", "recipientUid", "purpose", "amount", "status"]
     }
   },
   "firestore": {
@@ -141,7 +226,7 @@
     },
     "/users_public/{userId}": {
       "schema": { "$ref": "#/entities/UserPublic" },
-      "description": "Publicly readable marketplace directory profiles (no email/phone/address)."
+      "description": "Authenticated marketplace directory profiles including member display name and Google email."
     },
     "/member_statuses/{userId}": {
       "schema": { "$ref": "#/entities/MemberStatus" },
@@ -162,6 +247,22 @@
     "/jobs/{jobId}": {
       "schema": { "$ref": "#/entities/Job" },
       "description": "Marketplace job listings stored in Firestore with Drive-hosted work image URLs only."
+    },
+    "/push_subscriptions/{userId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "Owner-only Firebase push notification subscription status and preferences."
+    },
+    "/applications/{appId}": {
+      "schema": { "$ref": "#/entities/Application" },
+      "description": "Real-time job application records accessible to worker, employer, and admin."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Public mutual job reviews authored by verified participants."
+    },
+    "/wallet_payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/WalletPayment" },
+      "description": "Optional wallet-based payment ledger records accessible to payer, recipient, and admin."
     }
   }
 }

@@ -11,7 +11,12 @@ interface SwPushPayload {
   body?: string;
   url?: string;
   jobId?: string;
+  jobTitle?: string;
   category?: string;
+  type?: string;
+  senderUid?: string;
+  senderName?: string;
+  targetView?: string;
   tag?: string;
   urgent?: boolean;
   vibrate?: number[];
@@ -161,14 +166,24 @@ async function renderSystemNotification(payload: SwPushPayload) {
     data: {
       url: safeUrl,
       jobId: payload.jobId,
+      jobTitle: payload.jobTitle,
       category: payload.category,
+      type: payload.type,
+      senderUid: payload.senderUid,
+      senderName: payload.senderName,
+      targetView: payload.targetView,
       id: payload.id,
+      title,
+      body,
     },
     actions:
       Array.isArray(payload.actions) && payload.actions.length > 0
         ? payload.actions.slice(0, 2)
         : [
-            { action: 'open', title: 'Open Details' },
+            {
+              action: 'open',
+              title: payload.type === 'job_message' || payload.category === 'messages' ? 'Reply' : 'Open Details',
+            },
             { action: 'dismiss', title: 'Dismiss' },
           ],
   };
@@ -229,7 +244,18 @@ swSelf.addEventListener('notificationclick', (rawEvent) => {
     action?: string;
     notification: {
       close: () => void;
-      data?: { url?: string; jobId?: string; category?: string };
+      data?: {
+        url?: string;
+        jobId?: string;
+        jobTitle?: string;
+        category?: string;
+        type?: string;
+        senderUid?: string;
+        senderName?: string;
+        targetView?: string;
+        title?: string;
+        body?: string;
+      };
     };
     waitUntil: (p: Promise<unknown>) => void;
   };
@@ -237,9 +263,21 @@ swSelf.addEventListener('notificationclick', (rawEvent) => {
   event.notification.close();
   if (event.action === 'dismiss') return;
 
-  const rawUrl = event.notification.data?.url || '/';
+  const d = event.notification.data || {};
+  const rawUrl = d.url || '/';
   const safePath = rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? rawUrl : '/';
-  const targetFullUrl = new URL(safePath, swSelf.location.origin).toString();
+  const targetUrlObj = new URL(safePath, swSelf.location.origin);
+  if (d.type === 'job_message' || d.category === 'messages') {
+    if (!targetUrlObj.searchParams.has('view')) targetUrlObj.searchParams.set('view', 'chat');
+    if (d.jobId && !targetUrlObj.searchParams.has('job')) targetUrlObj.searchParams.set('job', d.jobId);
+    if (d.senderUid && !targetUrlObj.searchParams.has('peer')) targetUrlObj.searchParams.set('peer', d.senderUid);
+    if (d.senderName && !targetUrlObj.searchParams.has('peerName')) targetUrlObj.searchParams.set('peerName', d.senderName);
+    if (d.jobTitle && !targetUrlObj.searchParams.has('jobTitle')) targetUrlObj.searchParams.set('jobTitle', d.jobTitle);
+  } else if (d.jobId && !targetUrlObj.searchParams.has('job')) {
+    targetUrlObj.searchParams.set('job', d.jobId);
+  }
+  const finalRelativeUrl = targetUrlObj.pathname + targetUrlObj.search + targetUrlObj.hash;
+  const targetFullUrl = targetUrlObj.toString();
 
   event.waitUntil(
     (async () => {
@@ -253,8 +291,16 @@ swSelf.addEventListener('notificationclick', (rawEvent) => {
           await client.focus();
           client.postMessage({
             type: 'NAVIGATE_FROM_NOTIFICATION',
-            url: safePath,
-            jobId: event.notification.data?.jobId,
+            url: finalRelativeUrl,
+            jobId: d.jobId,
+            jobTitle: d.jobTitle,
+            category: d.category,
+            notifType: d.type,
+            senderUid: d.senderUid,
+            senderName: d.senderName,
+            targetView: d.targetView,
+            title: d.title,
+            body: d.body,
           });
           return;
         }
@@ -281,6 +327,8 @@ async function runBackgroundCatchupSync() {
       headers: { 'x-rozgar-uid': meta.uid },
     });
     if (!res.ok) return;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) return;
     const data = (await res.json()) as {
       ok?: boolean;
       notifications?: Array<{
@@ -289,7 +337,12 @@ async function runBackgroundCatchupSync() {
         body: string;
         url: string;
         jobId?: string;
+        jobTitle?: string;
         category?: string;
+        type?: string;
+        senderUid?: string;
+        senderName?: string;
+        targetView?: string;
         urgent?: boolean;
       }>;
       serverTime?: string;
@@ -302,7 +355,12 @@ async function runBackgroundCatchupSync() {
           body: item.body,
           url: item.url,
           jobId: item.jobId,
+          jobTitle: item.jobTitle,
           category: item.category,
+          type: item.type,
+          senderUid: item.senderUid,
+          senderName: item.senderName,
+          targetView: item.targetView,
           urgent: item.urgent,
           badgeCount: data.notifications.length,
         });

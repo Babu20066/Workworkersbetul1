@@ -136,6 +136,19 @@ export const BackgroundPushControlPanel: React.FC<BackgroundPushControlPanelProp
       ok: diagnostics.serviceWorkerReady,
     },
     {
+      label: 'Firebase Push Sync (Cloud)',
+      value: diagnostics.firebasePushReady
+        ? diagnostics.pushMode === 'hybrid'
+          ? 'Active (Hybrid)'
+          : 'Active (Firebase)'
+        : diagnostics.pushSubscribed
+        ? 'Web Push Active'
+        : uid
+        ? 'Ready to Enable'
+        : 'Sign in required',
+      ok: Boolean(diagnostics.firebasePushReady || diagnostics.pushSubscribed),
+    },
+    {
       label: 'Background Push (Auto-Secured)',
       value:
         diagnostics.pushSubscribed

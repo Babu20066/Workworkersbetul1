@@ -1,5 +1,9 @@
 import appsScriptCode from '../../apps-script/Code.gs?raw';
 import {
+  isFirebaseConfigured,
+  saveAppAppearanceDefaultsToFirestore,
+} from './firebaseService';
+import {
   ASSETS,
   BOOTSTRAP_ADMIN_EMAIL,
   DRIVE_CATEGORY_FOLDERS,
@@ -83,6 +87,7 @@ import {
 } from '../utils/appearancePrefs';
 import {
   calculateJobAcceptanceFee,
+  checkEmployerJobPostAadhaar,
   checkJobApplicationEligibility,
   computeWalletMetrics,
   generatePermanentReferralCode,
@@ -2839,6 +2844,16 @@ export async function createJobPosting(params: {
     : buildWageRange(params.payAmount, params.payAmount, params.payUnit);
 
   const employerRec = db.users.find((u) => u.uid === params.employerId);
+  const employerAadhaarCheck = checkEmployerJobPostAadhaar(
+    employerRec?.publicProfile,
+    employerRec?.privateUser
+  );
+  if (!employerAadhaarCheck.allowed) {
+    throw new Error(
+      employerAadhaarCheck.description ||
+        'Admin-approved Aadhaar verification is mandatory before posting any job.'
+    );
+  }
   const resolvedEmployerPhone =
     employerContactPhone || employerRec?.privateUser.phone || employerRec?.publicProfile.socialWhatsApp || '';
 
@@ -2847,7 +2862,7 @@ export async function createJobPosting(params: {
     employerId: params.employerId,
     employerName: clipString(params.employerName, 80),
     shopName: clipString(params.shopName, 100),
-    employerVerified: params.employerVerified,
+    employerVerified: employerAadhaarCheck.allowed,
     title: clipString(params.title, 120),
     category: params.category,
     ...(customCategory ? { customCategory, extra: { customCategory } } : {}),
@@ -6378,70 +6393,23 @@ export async function saveControllerAppDefaults(
     APP_DEFAULT_SOUND: clean.notifSoundEnabled ? 'true' : 'false',
   };
 
-  if (getAppsScriptUrl()) {
-    try {
-      const res = await callAppsScript<{
-        ok: boolean;
-        defaults: AppAppearanceDefaults;
-        publicConfig: Record<string, string>;
-      }>('controller_save_app_defaults', { ...clean } as Record<string, unknown>);
-      saveLocalAppDefaults(res.defaults || clean);
-      return {
-        defaults: res.defaults || clean,
-        publicConfig: res.publicConfig || configMapPatch,
-        savedToSheet: true,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!/Unknown action/i.test(msg)) {
-        throw err;
-      }
-      // Fallback: if older Code.gs does not have controller_save_app_defaults yet, persist locally
+  if (isFirebaseConfigured()) {
+    const fbRes = await saveAppAppearanceDefaultsToFirestore(clean, defaults.updatedBy);
+    if (!fbRes.ok) {
+      throw new Error(fbRes.error || 'Could not save default app settings to Firebase.');
     }
+    saveLocalAppDefaults(fbRes.defaults);
+    return {
+      defaults: fbRes.defaults,
+      publicConfig: configMapPatch,
+      savedToSheet: true,
+    };
   }
 
-  if (!memoryControllerToken) {
-    throw new Error('Unlock App Controller with PIN first.');
-  }
-
-  const db = loadLocalDb();
-  const me = db.users.find((u) => u.uid === localCurrentUid);
-  const prevLocal = loadLocalAppDefaults();
-  const nextDefaults = { ...BUILTIN_APP_DEFAULTS, ...(prevLocal || {}), ...clean };
-  saveLocalAppDefaults(nextDefaults);
-
-  const now = new Date().toISOString();
-  for (const [k, val] of Object.entries(configMapPatch)) {
-    const existing = db.appConfig.find((c) => c.key === k);
-    if (existing) {
-      existing.value = val;
-      existing.maskedValue = val;
-      existing.hasValue = val.length > 0;
-      existing.isActive = true;
-      existing.scope = 'public_client';
-      existing.updatedBy = me?.email || BOOTSTRAP_ADMIN_EMAIL || 'admin';
-      existing.updatedAt = now;
-    } else {
-      db.appConfig.push({
-        key: k,
-        label: k,
-        value: val,
-        maskedValue: val,
-        hasValue: val.length > 0,
-        category: 'branding',
-        scope: 'public_client',
-        description: 'Global App Controller default preference',
-        isActive: true,
-        updatedBy: me?.email || BOOTSTRAP_ADMIN_EMAIL || 'admin',
-        updatedAt: now,
-      });
-    }
-  }
-  saveLocalDb(db);
-
+  saveLocalAppDefaults(clean);
   return {
-    defaults: nextDefaults,
-    publicConfig: { ...buildLocalPublicConfigMap(db.appConfig), ...configMapPatch },
+    defaults: clean,
+    publicConfig: configMapPatch,
     savedToSheet: false,
   };
 }
@@ -6641,7 +6609,7 @@ export async function submitPaymentVerificationRequest(params: {
   }
   if (cleanReferralCode && params.purpose === 'subscription') {
     const meUser = db.users.find((u) => u.uid === params.uid);
-    if (meUser && !meUser.privateUser.referredByUid) {
+    if (meUser && !meUser.privateUser.referredByUid && !meUser.privateUser.referredByCode) {
       const matchedReferrer = db.users.find(
         (u) =>
           u.uid !== params.uid &&
@@ -7009,6 +6977,100 @@ export async function adminMarkCommissionUpiTransferred(params: {
   });
   saveLocalDb(db);
   return comm;
+}
+
+export async function adminDeletePaymentRequest(
+  requestId: string
+): Promise<{ ok: boolean; driveDeleted?: boolean }> {
+  if (getAppsScriptUrl()) {
+    try {
+      return await callAppsScript<{ ok: boolean; driveDeleted?: boolean }>(
+        'delete_payment_request',
+        { requestId }
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!/Unknown action/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  const db = loadLocalDb();
+  const target = db.paymentRequests.find((r) => r.id === requestId);
+  if (target?.receiptImageUrl) {
+    const idMatch = target.receiptImageUrl.match(/\/d\/([a-zA-Z0-9_-]{12,})|[?&]id=([a-zA-Z0-9_-]{12,})/);
+    const fid = idMatch?.[1] || idMatch?.[2] || '';
+    if (fid) {
+      db.driveFiles = db.driveFiles.filter((f) => f.id !== fid);
+    }
+  }
+  db.paymentRequests = db.paymentRequests.filter((r) => r.id !== requestId);
+  saveLocalDb(db);
+  return { ok: true, driveDeleted: false };
+}
+
+export async function adminDeleteReferralCommission(
+  commissionId: string
+): Promise<{ ok: boolean }> {
+  if (getAppsScriptUrl()) {
+    try {
+      return await callAppsScript<{ ok: boolean }>('delete_referral_commission', {
+        commissionId,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!/Unknown action/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  const db = loadLocalDb();
+  db.referralCommissions = db.referralCommissions.filter((c) => c.id !== commissionId);
+  saveLocalDb(db);
+  return { ok: true };
+}
+
+export async function adminDeleteUserKyc(
+  targetUid: string
+): Promise<{ ok: boolean; driveDeletedCount?: number }> {
+  if (getAppsScriptUrl()) {
+    try {
+      return await callAppsScript<{ ok: boolean; driveDeletedCount?: number }>(
+        'admin_delete_kyc',
+        { targetUid }
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!/Unknown action/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  const db = loadLocalDb();
+  const user = db.users.find((u) => u.uid === targetUid);
+  if (user) {
+    const removeIds = [
+      user.privateUser.aadhaarFrontFileId,
+      user.privateUser.aadhaarBackFileId,
+    ].filter(Boolean) as string[];
+    user.privateUser.idType = 'none';
+    user.privateUser.idLastFour = '';
+    user.privateUser.aadhaarMasked = '';
+    user.privateUser.aadhaarFrontFileId = '';
+    user.privateUser.aadhaarFrontUrl = '';
+    user.privateUser.aadhaarBackFileId = '';
+    user.privateUser.aadhaarBackUrl = '';
+    user.privateUser.verificationStatus = 'unverified';
+    user.privateUser.verificationNote = 'KYC details & images cleared by Admin.';
+    user.privateUser.aadhaarLocked = false;
+    user.privateUser.updatedAt = new Date().toISOString();
+    user.publicProfile.verificationStatus = 'unverified';
+    if (removeIds.length > 0) {
+      db.driveFiles = db.driveFiles.filter((f) => !removeIds.includes(f.id));
+    }
+  }
+  saveLocalDb(db);
+  return { ok: true, driveDeletedCount: 0 };
 }
 
 export async function adminReviewQualification(params: {

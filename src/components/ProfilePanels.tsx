@@ -323,6 +323,7 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const galleryFileInputRef = useRef<HTMLInputElement | null>(null);
   const marksheetFileInputRef = useRef<HTMLInputElement | null>(null);
+  const stagedAvatarDataUrlRef = useRef<string>('');
 
   const [activeTab, setActiveTab] = useState<'identity' | 'gallery' | 'qualifications' | 'referrals'>('identity');
   const [displayName, setDisplayName] = useState(publicProfile?.displayName || '');
@@ -645,8 +646,6 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
       setSwitchingIdentity(false);
     }
   };
-
-  const stagedAvatarDataUrlRef = useRef<string>('');
 
   const handleStageAvatarFile = async (file: File) => {
     setPreparingAvatar(true);

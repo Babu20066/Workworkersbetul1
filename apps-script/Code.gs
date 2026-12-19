@@ -165,17 +165,6 @@ function setupEnvironmentProperties(customProps) {
   return { ok: true, updatedKeys: updatedKeys };
 }
 
-function resetSchemaVerificationCache_() {
-  try {
-    var cache = CacheService.getScriptCache();
-    cache.remove('RM_SCHEMA_OK_V' + CONFIG.UNIVERSAL_ENGINE_VERSION);
-    cache.remove('RM_PUBLIC_CFG');
-    cache.remove('RM_DEV_APPS');
-    clearChunkedCache_('RM_PUBLIC_SNAP');
-  } catch (e) {}
-  return { ok: true };
-}
-
 function verifySharedSecretIfConfigured_(body) {
   var expectedSecret = getScriptEnv_('APPS_SCRIPT_SHARED_SECRET', '');
   if (!expectedSecret) return true;
@@ -594,7 +583,6 @@ function doPost(e) {
           res = handleCleanupExpiredJobPhotos_(token);
           break;
         case 'ensure_collection':
-        case 'universal_ensure_collection':
           res = handleEnsureCollection_(token, payload);
           break;
         case 'universal_set_policy':
@@ -607,11 +595,9 @@ function doPost(e) {
           res = handleUniversalUpsert_(token, payload);
           break;
         case 'collection_update':
-        case 'universal_patch':
           res = handleCollectionUpdate_(token, payload);
           break;
         case 'collection_delete':
-        case 'universal_delete':
           res = handleCollectionDelete_(token, payload);
           break;
         case 'core_record_patch':
@@ -668,9 +654,6 @@ function doPost(e) {
         case 'controller_app_upload_icon':
           res = handleControllerAppUploadIcon_(controllerToken, payload);
           break;
-        case 'controller_save_app_defaults':
-          res = handleControllerSaveAppDefaults_(token, controllerToken, payload);
-          break;
         case 'save_commerce_config':
           res = handleSaveCommerceConfig_(token, controllerToken, payload);
           break;
@@ -682,6 +665,15 @@ function doPost(e) {
           break;
         case 'mark_commission_paid':
           res = handleMarkCommissionPaid_(token, payload);
+          break;
+        case 'delete_payment_request':
+          res = handleDeletePaymentRequest_(token, payload);
+          break;
+        case 'delete_referral_commission':
+          res = handleDeleteReferralCommission_(token, payload);
+          break;
+        case 'admin_delete_kyc':
+          res = handleAdminDeleteKyc_(token, payload);
           break;
         case 'admin_review_qualification':
           res = handleAdminReviewQualification_(token, payload);
@@ -2464,6 +2456,17 @@ function handleCreateJob_(token, payload) {
   var session = requireAuth_(ws.spreadsheet, token);
   var employer = findRecordByField_(ws.spreadsheet, 'Users', 'uid', session.uid);
   if (!employer) return { ok: false, error: 'User profile missing.' };
+  var employerAadhaarOk = isWorkerAadhaarKycVerifiedServer_(employer, ws.spreadsheet);
+  if (!employerAadhaarOk) {
+    var kycStatusStr = String(employer.verificationStatus || 'unverified');
+    return {
+      ok: false,
+      error:
+        kycStatusStr === 'pending'
+          ? 'Your Aadhaar verification is pending Admin approval. You can post jobs once Admin approves your Aadhaar.'
+          : 'Proper Aadhaar verification approved by Admin is mandatory before posting any job. Please upload your Aadhaar in Profile -> KYC Vault and get Admin approval.',
+    };
+  }
   var createCheck = evaluateSubscriptionServiceServer_(ws.spreadsheet, employer, session, 'postJobs');
   if (!createCheck.allowed) {
     return { ok: false, error: createCheck.reason };
@@ -2495,7 +2498,7 @@ function handleCreateJob_(token, payload) {
     employerId: session.uid,
     employerName: clip_(employer.displayName || 'Employer', 80),
     shopName: clip_(payload.shopName || employer.businessName || employer.displayName || 'Local Shop', 100),
-    employerVerified: String(employer.verificationStatus) === 'verified',
+    employerVerified: employerAadhaarOk,
     title: clip_(payload.title || '', 120),
     category: category,
     description: clip_(payload.description || '', 1500),
@@ -2799,6 +2802,9 @@ function isWorkerAadhaarKycVerifiedServer_(userRow, spreadsheet) {
   }
   if (String(userRow.idType || '') === 'aadhaar') return true;
   if (String(userRow.aadhaarMasked || '').trim().length > 0) return true;
+  if (String(userRow.aadhaarFrontUrl || '').trim().length > 0) return true;
+  if (String(userRow.aadhaarFrontFileId || '').trim().length > 0) return true;
+  if (String(userRow.aadhaarBackUrl || '').trim().length > 0) return true;
   var docs = safeJson_(userRow.kycDocumentsJson, []);
   if (Array.isArray(docs)) {
     for (var i = 0; i < docs.length; i++) {
@@ -5997,88 +6003,6 @@ function upsertPublicAppConfig_(spreadsheet, key, value, label, description, act
   }
 }
 
-function handleControllerSaveAppDefaults_(token, controllerToken, payload) {
-  var ws = ensureWorkspace_();
-  var authorized = verifyControllerToken_(controllerToken);
-  var actor = 'controller';
-  if (token) {
-    var sess = verifySession_(ws.spreadsheet, token);
-    if (sess && sess.email) actor = sess.email;
-    if (!authorized && sess && sess.isAdmin) authorized = true;
-  }
-  if (!authorized) {
-    return { ok: false, error: 'App Controller PIN unlock required to save global app defaults.' };
-  }
-
-  var allowedDpi = ['400', '450', '500', '600'];
-  var allowedTheme = ['light', 'dark', 'system'];
-  var allowedAccent = ['royal', 'saffron', 'emerald', 'teal', 'rose', 'indigo', 'amber', 'slate'];
-  var allowedText = ['modern', 'classic', 'rounded', 'mono'];
-  var allowedCard = ['glass3d', 'flat', 'contrast'];
-  var allowedDensity = ['compact', 'comfortable', 'spacious'];
-  var allowedBottomNav = ['dock_glass', 'floating_capsule', 'curved_notch', 'neo_bevel', 'prism_ribbon', 'minimal_bar'];
-  var allowedHeader = ['glass_3d', 'floating_card', 'gradient_accent', 'layered_ribbon', 'minimal_crisp'];
-  var allowedSidebar = ['glass_rail', 'floating_drawer', 'deep_slate', 'bevel_tiles', 'minimal_rail'];
-  var allowedStartTab = ['explore', 'my_work', 'wallet', 'network'];
-  var allowedMapView = ['split', 'co_map', 'map', 'list'];
-
-  var dpiScale = allowedDpi.indexOf(String(payload.dpiScale || '')) >= 0 ? String(payload.dpiScale) : '450';
-  var themeMode = allowedTheme.indexOf(String(payload.themeMode || '')) >= 0 ? String(payload.themeMode) : 'light';
-  var accentTheme = allowedAccent.indexOf(String(payload.accentTheme || '')) >= 0 ? String(payload.accentTheme) : 'royal';
-  var textStyle = allowedText.indexOf(String(payload.textStyle || '')) >= 0 ? String(payload.textStyle) : 'modern';
-  var cardStyle = allowedCard.indexOf(String(payload.cardStyle || '')) >= 0 ? String(payload.cardStyle) : 'glass3d';
-  var layoutDensity = allowedDensity.indexOf(String(payload.layoutDensity || '')) >= 0 ? String(payload.layoutDensity) : 'comfortable';
-  var bottomNavStyle = allowedBottomNav.indexOf(String(payload.bottomNavStyle || '')) >= 0 ? String(payload.bottomNavStyle) : 'dock_glass';
-  var headerStyle = allowedHeader.indexOf(String(payload.headerStyle || '')) >= 0 ? String(payload.headerStyle) : 'glass_3d';
-  var sidebarStyle = allowedSidebar.indexOf(String(payload.sidebarStyle || '')) >= 0 ? String(payload.sidebarStyle) : 'glass_rail';
-  var defaultStartTab = allowedStartTab.indexOf(String(payload.defaultStartTab || '')) >= 0 ? String(payload.defaultStartTab) : 'explore';
-  var defaultMapView = allowedMapView.indexOf(String(payload.defaultMapView || '')) >= 0 ? String(payload.defaultMapView) : 'split';
-  var reducedMotion = Boolean(payload.reducedMotion);
-  var tactileFeedback = payload.tactileFeedback === undefined ? true : Boolean(payload.tactileFeedback);
-  var notifSoundEnabled = payload.notifSoundEnabled === undefined ? true : Boolean(payload.notifSoundEnabled);
-  var now = nowIso_();
-
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_DPI', dpiScale, 'Global Default App DPI', 'Default display DPI scale (400, 450, 500, 600) for all users.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_THEME', themeMode, 'Global Default Theme Mode', 'Default color mode (light, dark, system).', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_ACCENT', accentTheme, 'Global Default Accent Palette', 'Default brand accent color palette.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_TEXT_STYLE', textStyle, 'Global Default Text Style', 'Default typography preset (modern, classic, rounded, mono).', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_CARD_STYLE', cardStyle, 'Global Default Card Style', 'Default surface style (glass3d, flat, contrast).', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_DENSITY', layoutDensity, 'Global Default Layout Density', 'Default card spacing (compact, comfortable, spacious).', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_BOTTOM_NAV', bottomNavStyle, 'Global Default Bottom Nav Style', 'Default 3D bottom navigation bar style.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_HEADER_STYLE', headerStyle, 'Global Default Header Bar Style', 'Default 3D header bar style.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_SIDEBAR_STYLE', sidebarStyle, 'Global Default Slide Menu Style', 'Default 3D sidebar & mobile slide drawer style.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_START_TAB', defaultStartTab, 'Global Default Startup Tab', 'Default starting page on app open.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_MAP_VIEW', defaultMapView, 'Global Default Explore View', 'Default Explore map mode (split, co_map, map, list).', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_REDUCED_MOTION', reducedMotion ? 'true' : 'false', 'Global Default Reduced Motion', 'Reduce animations across the app by default.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_TACTILE', tactileFeedback ? 'true' : 'false', 'Global Default Tactile Press', 'Enable tactile press feedback by default.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_SOUND', notifSoundEnabled ? 'true' : 'false', 'Global Default Notification Sound', 'Enable notification alert chime by default.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_UPDATED_BY', actor, 'Global Defaults Updated By', 'Last controller/admin who updated global defaults.', actor);
-  upsertPublicAppConfig_(ws.spreadsheet, 'APP_DEFAULT_UPDATED_AT', now, 'Global Defaults Updated At', 'Timestamp when global defaults were saved.', actor);
-
-  return {
-    ok: true,
-    defaults: {
-      dpiScale: dpiScale,
-      themeMode: themeMode,
-      accentTheme: accentTheme,
-      textStyle: textStyle,
-      cardStyle: cardStyle,
-      layoutDensity: layoutDensity,
-      bottomNavStyle: bottomNavStyle,
-      headerStyle: headerStyle,
-      sidebarStyle: sidebarStyle,
-      defaultStartTab: defaultStartTab,
-      defaultMapView: defaultMapView,
-      reducedMotion: reducedMotion,
-      tactileFeedback: tactileFeedback,
-      notifSoundEnabled: notifSoundEnabled,
-      updatedBy: actor,
-      updatedAt: now,
-    },
-    publicConfig: getPublicConfigMap_(ws.spreadsheet),
-  };
-}
-
 // ==================== LOW-LEVEL SHEET & CRYPTO HELPERS ====================
 
 function sortNotifsForDisplayServer_(list) {
@@ -6848,7 +6772,7 @@ function handleSubmitPaymentRequest_(token, payload) {
   }
   var rawReceipt = String(req.receiptImageUrl || '').trim();
   var safeReceipt = rawReceipt.length <= 48000 ? rawReceipt : '';
-  if (rawReceipt.indexOf('data:image/') === 0 && rawReceipt.length > 48000) {
+  if (rawReceipt.indexOf('data:image/') === 0) {
     try {
       var rComma = rawReceipt.indexOf(',');
       if (rComma > 0) {
@@ -6883,7 +6807,11 @@ function handleSubmitPaymentRequest_(token, payload) {
   var cleanCheckoutRefCode = clip_(req.referralCodeUsed || '', 32).toUpperCase();
   if (cleanCheckoutRefCode && purpose === 'subscription') {
     var reqUserRow = findRecordByField_(ws.spreadsheet, 'Users', 'uid', session.uid);
-    if (reqUserRow && !String(reqUserRow.referredByUid || '').trim()) {
+    if (
+      reqUserRow &&
+      !String(reqUserRow.referredByUid || '').trim() &&
+      !String(reqUserRow.referredByCode || '').trim()
+    ) {
       var allUsersForRef = readRecords_(ws.spreadsheet, 'Users');
       for (var rui = 0; rui < allUsersForRef.length; rui++) {
         var candRef = allUsersForRef[rui];
@@ -7110,6 +7038,113 @@ function handleMarkCommissionPaid_(token, payload) {
   });
   var updated = findRecordByField_(ws.spreadsheet, 'Referral_Commissions', 'id', commId);
   return { ok: true, commission: parseCommissionRow_(updated || row) };
+}
+
+function extractDriveFileIdFromUrl_(url) {
+  var s = String(url || '').trim();
+  if (!s) return '';
+  var m1 = s.match(/\/d\/([a-zA-Z0-9_-]{12,})/);
+  if (m1 && m1[1]) return m1[1];
+  var m2 = s.match(/[?&]id=([a-zA-Z0-9_-]{12,})/);
+  if (m2 && m2[1]) return m2[1];
+  return '';
+}
+
+function handleDeletePaymentRequest_(token, payload) {
+  var ws = ensureWorkspace_();
+  var session = requireAuth_(ws.spreadsheet, token);
+  if (!session.isAdmin) return { ok: false, error: 'Admin access required.' };
+  var requestId = String(payload.requestId || '');
+  if (!requestId) return { ok: false, error: 'Payment request ID is required.' };
+  var row = findRecordByField_(ws.spreadsheet, 'Payment_Requests', 'id', requestId);
+  if (!row) return { ok: false, error: 'Payment request not found.' };
+
+  var fileId = extractDriveFileIdFromUrl_(row.receiptImageUrl || '');
+  var driveDeleted = false;
+  if (fileId) {
+    try {
+      DriveApp.getFileById(fileId).setTrashed(true);
+      driveDeleted = true;
+    } catch (e) {
+      // Ignore if file already removed
+    }
+    try {
+      deleteRowByField_(ws.spreadsheet, 'Drive_Files', 'id', fileId);
+    } catch (e2) {}
+  }
+
+  deleteRowByField_(ws.spreadsheet, 'Payment_Requests', 'id', requestId);
+  return { ok: true, deletedId: requestId, driveDeleted: driveDeleted };
+}
+
+function handleDeleteReferralCommission_(token, payload) {
+  var ws = ensureWorkspace_();
+  var session = requireAuth_(ws.spreadsheet, token);
+  if (!session.isAdmin) return { ok: false, error: 'Admin access required.' };
+  var commId = String(payload.commissionId || '');
+  if (!commId) return { ok: false, error: 'Commission ID is required.' };
+  var row = findRecordByField_(ws.spreadsheet, 'Referral_Commissions', 'id', commId);
+  if (!row) return { ok: false, error: 'Referral commission record not found.' };
+  deleteRowByField_(ws.spreadsheet, 'Referral_Commissions', 'id', commId);
+  return { ok: true, deletedId: commId };
+}
+
+function handleAdminDeleteKyc_(token, payload) {
+  var ws = ensureWorkspace_();
+  var session = requireAuth_(ws.spreadsheet, token);
+  if (!session.isAdmin) return { ok: false, error: 'Admin access required.' };
+  var targetUid = String(payload.targetUid || '');
+  if (!targetUid) return { ok: false, error: 'Target member UID is required.' };
+  var existing = findRecordByField_(ws.spreadsheet, 'Users', 'uid', targetUid);
+  if (!existing) return { ok: false, error: 'Member not found.' };
+
+  var toTrash = [];
+  if (existing.aadhaarFrontFileId) toTrash.push(String(existing.aadhaarFrontFileId));
+  else if (existing.aadhaarFrontUrl) {
+    var fId = extractDriveFileIdFromUrl_(existing.aadhaarFrontUrl);
+    if (fId) toTrash.push(fId);
+  }
+  if (existing.aadhaarBackFileId) toTrash.push(String(existing.aadhaarBackFileId));
+  else if (existing.aadhaarBackUrl) {
+    var bId = extractDriveFileIdFromUrl_(existing.aadhaarBackUrl);
+    if (bId) toTrash.push(bId);
+  }
+
+  var driveDeletedCount = 0;
+  for (var i = 0; i < toTrash.length; i++) {
+    try {
+      DriveApp.getFileById(toTrash[i]).setTrashed(true);
+      driveDeletedCount++;
+    } catch (e) {}
+    try {
+      deleteRowByField_(ws.spreadsheet, 'Drive_Files', 'id', toTrash[i]);
+    } catch (e2) {}
+  }
+
+  updateRowByField_(ws.spreadsheet, 'Users', 'uid', targetUid, {
+    idType: 'none',
+    idLastFour: '',
+    aadhaarMasked: '',
+    aadhaarFrontFileId: '',
+    aadhaarFrontUrl: '',
+    aadhaarBackFileId: '',
+    aadhaarBackUrl: '',
+    verificationStatus: 'unverified',
+    verificationNote: 'KYC details & images cleared by Admin.',
+    aadhaarLocked: false,
+    updatedAt: nowIso_(),
+  });
+
+  createNotification_(ws.spreadsheet, {
+    recipientUid: targetUid,
+    senderUid: session.uid,
+    type: 'verification_update',
+    title: 'KYC Records Cleared by Admin',
+    message: 'Your previous KYC details and ID images were removed. Please submit fresh KYC before applying or posting jobs.',
+    targetView: 'settings',
+  });
+
+  return { ok: true, targetUid: targetUid, driveDeletedCount: driveDeletedCount };
 }
 
 function handleAdminReviewQualification_(token, payload) {

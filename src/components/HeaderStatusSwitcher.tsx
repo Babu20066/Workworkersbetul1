@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { NETWORK_IDENTITY_OPTIONS, type LanguageCode, type NetworkIdentity } from '../types';
 import type { WorkIntent } from '../utils/introAnd3DPrefs';
-import { HIRE_SUB_ROLES, HIRE_SUB_ROLES_HI, WORK_SUB_ROLES, WORK_SUB_ROLES_HI } from './AppIntroOverlay';
+import { HIRE_SUB_ROLES, HIRE_SUB_ROLES_HI, WORK_SUB_ROLES, WORK_SUB_ROLES_HI } from '../constants/roleOptions';
 import { OverlayPortal, OVERLAY_Z } from './OverlayPortal';
 
 export interface StatusVisualConfig {
