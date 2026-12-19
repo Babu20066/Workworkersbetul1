@@ -1,0 +1,167 @@
+{
+  "entities": {
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Private authenticated user account and PII fields isolated from public profile listings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "networkIdentity": { "type": "string", "enum": ["worker", "employee", "shop_owner", "contractor", "freelancer"] },
+        "phone": { "type": "string", "maxLength": 32 },
+        "fullAddress": { "type": "string", "maxLength": 300 },
+        "referredByCode": { "type": "string", "maxLength": 32 },
+        "verificationStatus": { "type": "string", "enum": ["unverified", "pending", "verified", "rejected"] },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "networkIdentity", "verificationStatus", "accountStatus"]
+    },
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Publicly visible marketplace profile fields with no sensitive PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "businessName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "networkIdentity": { "type": "string", "enum": ["worker", "employee", "shop_owner", "contractor", "freelancer"] },
+        "city": { "type": "string", "maxLength": 120 },
+        "skills": { "type": "array" },
+        "avatarUrl": { "type": "string", "maxLength": 75000 },
+        "availableForWork": { "type": "boolean" },
+        "verificationStatus": { "type": "string", "enum": ["unverified", "pending", "verified", "rejected"] },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "isPublic": { "type": "boolean" },
+        "ratingAvg": { "type": "number" },
+        "ratingCount": { "type": "number" },
+        "completedJobs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "networkIdentity", "availableForWork", "verificationStatus", "accountStatus", "isPublic"]
+    },
+    "JobChat": {
+      "title": "JobChat",
+      "description": "Real-time direct messages exchanged between employer and worker for a job.",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jobTitle": { "type": "string", "maxLength": 160 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 80 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "number" }
+      },
+      "required": ["jobId", "senderUid", "senderName", "recipientUid", "text", "read", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Real-time in-app notification delivered to a specific member.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "type": { "type": "string", "maxLength": 40 },
+        "read": { "type": "boolean" },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "targetView": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "number" }
+      },
+      "required": ["userId", "senderUid", "title", "message", "type", "read", "createdAt"]
+    },
+    "JobOtp": {
+      "title": "JobOtp",
+      "description": "Short-lived 4-digit OTP record for verifying job application phone confirmation.",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workerPhone": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "otp": { "type": "string", "minLength": 4, "maxLength": 4 },
+        "verified": { "type": "boolean" },
+        "expiresAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "verifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jobId", "workerPhone", "uid", "otp", "verified", "expiresAt", "createdAt"]
+    },
+    "MemberStatus": {
+      "title": "MemberStatus",
+      "description": "Live member presence, role mode, and work availability status mirrored alongside Realtime Database.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "state": { "type": "string", "enum": ["online", "busy", "offline"] },
+        "availableForWork": { "type": "boolean" },
+        "networkIdentity": { "type": "string", "enum": ["worker", "employee", "shop_owner", "contractor", "freelancer"] },
+        "workIntent": { "type": "string", "enum": ["hire", "work"] },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "lastSeen": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "state", "availableForWork", "networkIdentity", "workIntent"]
+    },
+    "Job": {
+      "title": "Job",
+      "description": "Marketplace job listing metadata stored in Firestore; work images store Google Drive URLs only (never raw base64).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "employerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "employerName": { "type": "string", "maxLength": 120 },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string" },
+        "description": { "type": "string", "maxLength": 3000 },
+        "payAmount": { "type": "number" },
+        "payUnit": { "type": "string" },
+        "city": { "type": "string", "maxLength": 120 },
+        "workPhotos": { "type": "array" },
+        "status": { "type": "string", "maxLength": 40 },
+        "isPublic": { "type": "boolean" }
+      },
+      "required": ["id", "employerId", "title", "status", "isPublic"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Owner/admin-only private PII profile documents created after Google Sign-In."
+    },
+    "/users_public/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "Publicly readable marketplace directory profiles (no email/phone/address)."
+    },
+    "/member_statuses/{userId}": {
+      "schema": { "$ref": "#/entities/MemberStatus" },
+      "description": "Live member presence, role mode, and availability status."
+    },
+    "/job_chats/{chatId}": {
+      "schema": { "$ref": "#/entities/JobChat" },
+      "description": "Real-time direct chat messages restricted to sender and recipient."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Real-time notifications restricted to recipient read/update and authenticated create."
+    },
+    "/job_otps/{otpId}": {
+      "schema": { "$ref": "#/entities/JobOtp" },
+      "description": "Owner-only job application OTP verification records."
+    },
+    "/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/Job" },
+      "description": "Marketplace job listings stored in Firestore with Drive-hosted work image URLs only."
+    }
+  }
+}

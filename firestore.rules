@@ -1,0 +1,338 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ── Global Default-Deny Safety Net ────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ── Reusable Hardened Primitives ──────────────────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isPrimeAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'partebhupendra8989@gmail.com';
+    }
+
+    function isAdmin() {
+      return isPrimeAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ── Validation Blueprints ─────────────────────────────────────────────
+    function isValidUserPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'networkIdentity', 'verificationStatus', 'accountStatus']) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'role', 'networkIdentity', 'phone', 'fullAddress',
+          'referredByCode', 'verificationStatus', 'accountStatus', 'lastLoginAt', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        data.email is string && data.email.size() <= 160 &&
+        data.role in ['user', 'admin'] &&
+        data.networkIdentity in ['worker', 'employee', 'shop_owner', 'contractor', 'freelancer'] &&
+        data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected'] &&
+        data.accountStatus in ['active', 'suspended'] &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('fullAddress' in data) || (data.fullAddress is string && data.fullAddress.size() <= 300)) &&
+        (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 32));
+    }
+
+    function isValidUserPublic(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'role', 'networkIdentity', 'availableForWork',
+          'verificationStatus', 'accountStatus', 'isPublic'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'businessName', 'role', 'networkIdentity', 'city',
+          'skills', 'avatarUrl', 'availableForWork', 'verificationStatus',
+          'accountStatus', 'isPublic', 'ratingAvg', 'ratingCount', 'completedJobs', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        (!('businessName' in data) || (data.businessName is string && data.businessName.size() <= 120)) &&
+        data.role in ['user', 'admin'] &&
+        data.networkIdentity in ['worker', 'employee', 'shop_owner', 'contractor', 'freelancer'] &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        (!('skills' in data) || (data.skills is list && data.skills.size() <= 20)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 75000)) &&
+        data.availableForWork is bool &&
+        data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected'] &&
+        data.accountStatus in ['active', 'suspended'] &&
+        data.isPublic is bool;
+    }
+
+    function isValidJobChat(data) {
+      return data.keys().hasAll(['jobId', 'senderUid', 'senderName', 'recipientUid', 'text', 'read', 'createdAt']) &&
+        data.keys().hasOnly([
+          'jobId', 'jobTitle', 'senderUid', 'senderName', 'recipientUid',
+          'recipientName', 'participants', 'text', 'read', 'createdAt', 'expiresAt'
+        ]) &&
+        data.jobId is string && data.jobId.size() >= 1 && data.jobId.size() <= 128 &&
+        (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 160)) &&
+        data.senderUid == request.auth.uid &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+        data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+        (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() <= 80)) &&
+        (!('participants' in data) || (data.participants is list && data.participants.size() == 2 && request.auth.uid in data.participants)) &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+        data.read is bool &&
+        (!('expiresAt' in data) || data.expiresAt is number || data.expiresAt is timestamp);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['userId', 'senderUid', 'title', 'message', 'type', 'read', 'createdAt']) &&
+        data.keys().hasOnly([
+          'userId', 'senderUid', 'title', 'message', 'type', 'read',
+          'jobId', 'targetView', 'createdAt', 'expiresAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.senderUid == request.auth.uid &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+        data.type is string && data.type.size() <= 40 &&
+        data.read is bool &&
+        (!('jobId' in data) || (data.jobId is string && data.jobId.size() <= 128)) &&
+        (!('targetView' in data) || (data.targetView is string && data.targetView.size() <= 64)) &&
+        (!('expiresAt' in data) || data.expiresAt is number || data.expiresAt is timestamp);
+    }
+
+    function isValidJobOtp(data) {
+      return data.keys().hasAll(['jobId', 'workerPhone', 'uid', 'otp', 'verified', 'expiresAt', 'createdAt']) &&
+        data.keys().hasOnly(['jobId', 'workerPhone', 'uid', 'otp', 'verified', 'expiresAt', 'createdAt', 'verifiedAt']) &&
+        data.jobId is string && data.jobId.size() >= 1 && data.jobId.size() <= 128 &&
+        data.workerPhone is string && data.workerPhone.matches('^[0-9]{10}$') &&
+        data.uid == request.auth.uid &&
+        data.otp is string && data.otp.matches('^[0-9]{4}$') &&
+        data.verified is bool &&
+        data.expiresAt is number;
+    }
+
+    function isValidMemberStatus(data, userId) {
+      return data.keys().hasAll(['uid', 'state', 'availableForWork', 'networkIdentity', 'workIntent']) &&
+        data.keys().hasOnly([
+          'uid', 'state', 'availableForWork', 'networkIdentity', 'workIntent',
+          'displayName', 'avatarUrl', 'lastSeen', 'updatedAt'
+        ]) &&
+        data.uid == userId &&
+        data.state in ['online', 'busy', 'offline'] &&
+        data.availableForWork is bool &&
+        data.networkIdentity in ['worker', 'employee', 'shop_owner', 'contractor', 'freelancer'] &&
+        data.workIntent in ['hire', 'work'] &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 500)) &&
+        (!('lastSeen' in data) || data.lastSeen is number) &&
+        (!('updatedAt' in data) || data.updatedAt is number);
+    }
+
+    function isValidJob(data, jobId) {
+      return data.keys().hasAll(['id', 'employerId', 'title', 'status', 'isPublic']) &&
+        data.keys().hasOnly([
+          'id', 'employerId', 'employerName', 'shopName', 'employerVerified',
+          'title', 'category', 'customCategory', 'description',
+          'payAmount', 'payUnit', 'wage_range', 'workersNeeded', 'shiftTime',
+          'address', 'landmark', 'city', 'lat', 'lng',
+          'skills', 'requiredQualifications', 'qualificationNote',
+          'contactVisibility', 'employerContactPhone', 'workPhotos',
+          'status', 'escrowStatus', 'assignedWorkerId', 'assignedWorkerName',
+          'isPublic', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == jobId &&
+        data.employerId is string && data.employerId.size() >= 1 && data.employerId.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        (!('employerName' in data) || (data.employerName is string && data.employerName.size() <= 120)) &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 160)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
+        (!('payAmount' in data) || data.payAmount is number) &&
+        (!('workersNeeded' in data) || data.workersNeeded is number) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 400)) &&
+        (!('landmark' in data) || (data.landmark is string && data.landmark.size() <= 200)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        (!('lat' in data) || data.lat is number) &&
+        (!('lng' in data) || data.lng is number) &&
+        (!('skills' in data) || (data.skills is list && data.skills.size() <= 20)) &&
+        (!('workPhotos' in data) || (data.workPhotos is list && data.workPhotos.size() <= 12)) &&
+        data.status is string && data.status.size() <= 40 &&
+        data.isPublic is bool;
+    }
+
+    // ── Collection Rules ──────────────────────────────────────────────────
+
+    // Connectivity probe doc (read-only)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Admins registry (console-managed)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isOwner(adminId);
+      allow list, write: if false;
+    }
+
+    // Private PII user profiles (strictly owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
+        isValidUserPrivate(incoming(), userId) &&
+        (incoming().role == 'user' || isPrimeAdmin()) &&
+        incoming().verificationStatus == 'unverified' &&
+        incoming().accountStatus == 'active';
+      allow update: if isValidId(userId) && isValidUserPrivate(incoming(), userId) && (
+        isAdmin() ||
+        (isOwner(userId) && isVerifiedUser() &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().accountStatus == existing().accountStatus &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'networkIdentity', 'phone', 'fullAddress', 'referredByCode', 'lastLoginAt', 'updatedAt'
+          ]))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Public marketplace profiles (no PII)
+    match /users_public/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
+        isValidUserPublic(incoming(), userId) &&
+        (incoming().role == 'user' || isPrimeAdmin()) &&
+        incoming().verificationStatus == 'unverified' &&
+        incoming().accountStatus == 'active';
+      allow update: if isValidId(userId) && isValidUserPublic(incoming(), userId) && (
+        isAdmin() ||
+        (isOwner(userId) && isVerifiedUser() &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().accountStatus == existing().accountStatus &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'businessName', 'networkIdentity', 'city',
+            'skills', 'avatarUrl', 'availableForWork', 'isPublic', 'updatedAt'
+          ]))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Live member presence, role mode, and availability status (real-time fallback/mirror with RTDB)
+    match /member_statuses/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
+        isValidMemberStatus(incoming(), userId);
+      allow update: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
+        isValidMemberStatus(incoming(), userId);
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Real-time job chat (sender and recipient only)
+    match /job_chats/{chatId} {
+      allow get: if isValidId(chatId) && isSignedIn() && (
+        existing().senderUid == request.auth.uid ||
+        existing().recipientUid == request.auth.uid ||
+        ('participants' in existing() && request.auth.uid in existing().participants) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.senderUid == request.auth.uid ||
+        resource.data.recipientUid == request.auth.uid ||
+        ('participants' in resource.data && request.auth.uid in resource.data.participants) ||
+        isAdmin()
+      );
+      allow create: if isValidId(chatId) && isVerifiedUser() &&
+        isValidJobChat(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(chatId) && isVerifiedUser() &&
+        existing().recipientUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
+        incoming().read is bool;
+      allow delete: if isAdmin() || (
+        isVerifiedUser() && (
+          existing().senderUid == request.auth.uid ||
+          existing().recipientUid == request.auth.uid ||
+          ('participants' in existing() && request.auth.uid in existing().participants)
+        ) &&
+        existing().createdAt is timestamp &&
+        existing().createdAt < request.time - duration.value(4, 'd')
+      );
+    }
+
+    // Real-time notifications (recipient read/update; auto-delete after 4 days)
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && isSignedIn() &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() &&
+        (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(notifId) && isVerifiedUser() &&
+        isValidNotification(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(notifId) && isVerifiedUser() &&
+        existing().userId == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']) &&
+        incoming().read is bool;
+      allow delete: if isAdmin() || (
+        isVerifiedUser() &&
+        existing().userId == request.auth.uid &&
+        existing().createdAt is timestamp &&
+        existing().createdAt < request.time - duration.value(4, 'd')
+      );
+    }
+
+    // Marketplace job listings (structured metadata + Google Drive URLs only for work images)
+    match /jobs/{jobId} {
+      allow get: if isValidId(jobId) && (existing().isPublic == true || isSignedIn());
+      allow list: if resource.data.isPublic == true || isSignedIn();
+      allow create: if isValidId(jobId) && isVerifiedUser() &&
+        isValidJob(incoming(), jobId) &&
+        (incoming().employerId == request.auth.uid || isAdmin());
+      allow update: if isValidId(jobId) && isVerifiedUser() &&
+        isValidJob(incoming(), jobId) &&
+        (existing().employerId == request.auth.uid || isAdmin()) &&
+        incoming().employerId == existing().employerId;
+      allow delete: if isValidId(jobId) && isVerifiedUser() &&
+        (existing().employerId == request.auth.uid || isAdmin());
+    }
+
+    // Job Application OTP records (strictly owner)
+    match /job_otps/{otpId} {
+      allow get: if isValidId(otpId) && isSignedIn() && existing().uid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(otpId) && isVerifiedUser() &&
+        isValidJobOtp(incoming()) &&
+        incoming().verified == false &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(otpId) && isVerifiedUser() &&
+        existing().uid == request.auth.uid &&
+        existing().verified == false &&
+        incoming().verified == true &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'verifiedAt']) &&
+        incoming().verifiedAt == request.time;
+      allow delete: if isAdmin();
+    }
+  }
+}

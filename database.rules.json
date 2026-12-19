@@ -1,0 +1,21 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "status": {
+      ".read": "auth != null",
+      "$uid": {
+        ".read": "auth != null",
+        ".write": "auth != null && auth.uid == $uid",
+        ".validate": "newData.hasChildren(['uid', 'state', 'availableForWork', 'networkIdentity', 'workIntent']) && newData.child('uid').val() === $uid && (newData.child('state').val() === 'online' || newData.child('state').val() === 'busy' || newData.child('state').val() === 'offline') && (newData.child('workIntent').val() === 'hire' || newData.child('workIntent').val() === 'work') && newData.child('availableForWork').isBoolean() && (newData.child('networkIdentity').val() === 'worker' || newData.child('networkIdentity').val() === 'employee' || newData.child('networkIdentity').val() === 'shop_owner' || newData.child('networkIdentity').val() === 'contractor' || newData.child('networkIdentity').val() === 'freelancer')"
+      }
+    },
+    "job_status": {
+      ".read": "auth != null",
+      "$jobId": {
+        ".write": "auth != null",
+        ".validate": "newData.hasChildren(['jobId', 'status']) && newData.child('jobId').val() === $jobId && newData.child('status').isString()"
+      }
+    }
+  }
+}
