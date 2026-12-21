@@ -2,14 +2,21 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Eye,
+  EyeOff,
   Gift,
   Loader2,
+  Lock,
+  Mail,
   Phone,
   Smartphone,
   User,
   X,
 } from 'lucide-react';
 import {
+  generatePinSalt,
+  hashUserPin,
+  isValidSixDigitPin,
   saveFirebaseSessionCache,
   syncUserToFirestore,
   updateRealtimeStatus,
@@ -77,6 +84,9 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
   const [referredByCode, setReferredByCode] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [phone, setPhone] = useState('');
+  const [pin, setPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
+  const [showPin, setShowPin] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [supportsContactPicker, setSupportsContactPicker] = useState(false);
@@ -96,6 +106,9 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
     setError(null);
     setDisplayName((publicProfile?.displayName || user.displayName || '').trim());
     setPhone(normalizeTenDigitIndianMobile(privateUser?.phone || ''));
+    setPin('');
+    setConfirmPin('');
+    setShowPin(false);
     setReferredByCode(
       (privateUser?.referredByCode || initialReferralCode || '').trim().toUpperCase()
     );
@@ -155,6 +168,27 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
       );
       return;
     }
+    const cleanPin = pin.replace(/\D+/g, '').slice(0, 6);
+    const cleanConfirmPin = confirmPin.replace(/\D+/g, '').slice(0, 6);
+    const mustSetPin = !privateUser?.hasPin || cleanPin.length > 0 || cleanConfirmPin.length > 0;
+    if (mustSetPin) {
+      if (!isValidSixDigitPin(cleanPin)) {
+        setError(
+          isHi
+            ? 'कृपया ठीक 6 अंकों का सिक्योरिटी PIN बनाएं।'
+            : 'Please create a valid 6-digit numeric PIN (replaces password).'
+        );
+        return;
+      }
+      if (cleanPin !== cleanConfirmPin) {
+        setError(
+          isHi
+            ? 'दोनों 6-अंकों के PIN मेल नहीं खा रहे।'
+            : 'Both 6-digit PIN entries must match.'
+        );
+        return;
+      }
+    }
 
     setSaving(true);
     try {
@@ -196,6 +230,20 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
         isPrimeAdmin: Boolean(user.isPrimeAdmin || publicProfile?.isPrimeAdmin),
         updatedAt: nowIso,
       };
+      let pinFields: Pick<PrivateUser, 'pinHash' | 'pinSalt' | 'hasPin' | 'pinSetAt'> = {};
+      if (isValidSixDigitPin(cleanPin)) {
+        const pinSalt = generatePinSalt();
+        const pinHash = await hashUserPin(cleanPin, pinSalt);
+        pinFields = { pinHash, pinSalt, hasPin: true, pinSetAt: nowIso };
+      } else if (privateUser?.hasPin) {
+        pinFields = {
+          pinHash: privateUser.pinHash,
+          pinSalt: privateUser.pinSalt,
+          hasPin: true,
+          pinSetAt: privateUser.pinSetAt,
+        };
+      }
+
       const nextPrivateUser: PrivateUser = {
         ...(privateUser || {
           uid,
@@ -206,10 +254,11 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
           createdAt: nowIso,
         }),
         uid,
-        email: user.email,
+        email: (user.email || privateUser?.email || '').trim().toLowerCase(),
         networkIdentity: preservedIdentity,
         phone: cleanPhone,
         referredByCode: privateUser?.referredByCode || cleanRef || undefined,
+        ...pinFields,
         isAdmin: Boolean(user.isAdmin || privateUser?.isAdmin),
         isPrimeAdmin: Boolean(user.isPrimeAdmin || privateUser?.isPrimeAdmin),
         lastLoginAt: nowIso,
@@ -469,6 +518,85 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
                     ? 'बॉक्स पर टैप करने पर आपके फ़ोन/सिम नंबर का सुझाव अपने आप दिखेगा।'
                     : 'Tap the box to pick your SIM / saved phone number automatically.'}
                 </span>
+              </p>
+            </div>
+
+            {/* Field 3: Auto-filled Google Email (read-only) */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="onboarding-email"
+                  className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  <Mail className="w-3.5 h-3.5 text-indigo-600" />
+                  {isHi ? 'Google ईमेल (अपने आप भरा)' : 'Google Email (Auto-filled)'}
+                </label>
+                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                  {isHi ? 'वेरिफाइड' : 'Verified'}
+                </span>
+              </div>
+              <input
+                id="onboarding-email"
+                name="email"
+                type="email"
+                readOnly
+                value={(user.email || privateUser?.email || '').trim().toLowerCase()}
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/60 dark:bg-emerald-950/25 text-sm font-semibold text-slate-800 dark:text-emerald-100 cursor-not-allowed focus:outline-none"
+              />
+            </div>
+
+            {/* Field 4: 6-Digit Security PIN (replaces password) */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-950/50 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-800 dark:text-slate-100">
+                  <Lock className="w-3.5 h-3.5 text-blue-600" />
+                  <span>
+                    {privateUser?.hasPin
+                      ? isHi ? '6-अंकों का PIN बदलें (वैकल्पिक)' : 'Change 6-Digit PIN (Optional)'
+                      : isHi ? '6-अंकों का सिक्योरिटी PIN बनाएं *' : 'Create 6-Digit PIN *'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPin((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  {showPin ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  <span>{showPin ? (isHi ? 'छुपाएं' : 'Hide') : (isHi ? 'दिखाएं' : 'Show')}</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <input
+                  id="onboarding-pin"
+                  name="newPin"
+                  type={showPin ? 'text' : 'password'}
+                  inputMode="numeric"
+                  autoComplete="new-password"
+                  maxLength={6}
+                  required={!privateUser?.hasPin}
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value.replace(/\D+/g, '').slice(0, 6))}
+                  placeholder={isHi ? '6 अंकों का PIN' : '6-digit PIN'}
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-center font-mono text-base font-extrabold tracking-[0.28em] text-slate-900 dark:text-white placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:tracking-normal focus:outline-none focus:border-blue-500"
+                />
+                <input
+                  id="onboarding-confirm-pin"
+                  name="confirmPin"
+                  type={showPin ? 'text' : 'password'}
+                  inputMode="numeric"
+                  autoComplete="new-password"
+                  maxLength={6}
+                  required={!privateUser?.hasPin}
+                  value={confirmPin}
+                  onChange={(e) => setConfirmPin(e.target.value.replace(/\D+/g, '').slice(0, 6))}
+                  placeholder={isHi ? 'PIN दोबारा' : 'Confirm PIN'}
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-center font-mono text-base font-extrabold tracking-[0.28em] text-slate-900 dark:text-white placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:tracking-normal focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {isHi
+                  ? 'अब पासवर्ड की जगह यही 6-अंकों का PIN सुरक्षित (SHA-256 एन्क्रिप्टेड) Firebase में सेव होगा।'
+                  : 'Replaces password — stored securely as a salted SHA-256 hash in Firebase.'}
               </p>
             </div>
 

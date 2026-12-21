@@ -260,6 +260,8 @@ html[data-text-style="mono"] {
 html,
 body {
   overscroll-behavior-y: none;
+  overflow-x: clip;
+  max-width: 100%;
 }
 
 body {
@@ -336,16 +338,16 @@ h1, h2, h3, h4, .font-display {
 @keyframes fadeInUp {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translate3d(0, 4px, 0);
   }
   to {
     opacity: 1;
-    transform: none;
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .fade-in-up {
-  animation: fadeInUp 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: fadeInUp 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 ::-webkit-scrollbar {
@@ -728,6 +730,8 @@ html[data-header-style="floating_card"] {
 
 .app-main-viewport {
   padding-bottom: var(--app-bottom-clear);
+  min-width: 0;
+  overflow-x: clip;
 }
 
 @media (min-width: 768px) {
@@ -765,6 +769,10 @@ html[data-header-style="floating_card"] {
 
 main.app-workspace-main {
   position: relative;
+  isolation: isolate;
+  z-index: 0;
+  min-width: 0;
+  overflow-x: clip;
 }
 
 /* Soft Matte Clay Cards over the Pastel Canvas (Light Mode) */
@@ -804,24 +812,15 @@ main.app-workspace-main :where(input:not([type="checkbox"]):not([type="radio"]):
     inset -2px -2px 6px rgba(255, 255, 255, 0.05);
 }
 
-/* Springy Clay Interactive Hover Lift for Articles & Interactive Cards */
+/* Springy Clay Interactive Hover Lift for Articles & Interactive Cards (compositor-friendly) */
 main.app-workspace-main article:where([class*="rounded-2xl"], [class*="rounded-3xl"]):hover {
-  transform: translateY(-3px);
-  box-shadow:
-    inset 6px 6px 14px rgba(255, 255, 255, 0.99),
-    inset -5px -5px 12px rgba(var(--brand-primary-rgb), 0.16),
-    0 20px 36px -12px rgba(var(--brand-primary-rgb), 0.28),
-    0 6px 14px -4px rgba(68, 84, 146, 0.12);
+  transform: translate3d(0, -2px, 0);
+  border-color: rgba(var(--brand-primary-rgb), 0.42);
 }
 
 .dark main.app-workspace-main article:where([class*="rounded-2xl"], [class*="rounded-3xl"]):hover {
-  transform: translateY(-3px);
+  transform: translate3d(0, -2px, 0);
   border-color: rgba(var(--brand-primary-rgb), 0.5);
-  box-shadow:
-    inset 4px 4px 10px rgba(255, 255, 255, 0.1),
-    inset -5px -5px 12px rgba(4, 7, 20, 0.74),
-    0 22px 38px -12px rgba(2, 5, 18, 0.88),
-    0 6px 18px -4px rgba(var(--brand-primary-rgb), 0.3);
 }
 
 /* ============================================================================
@@ -1344,16 +1343,367 @@ html:not(.dark)[data-accent="slate"] .app-sidebar-deep-slate {
   transition: margin-top 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Scroll performance isolation for off-screen job cards & list rows */
+/* Lightweight scroll containment without content-visibility height jumps */
 .job-card-perf {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 188px;
   contain: layout style;
 }
 
 .job-list-row-perf {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 84px;
   contain: layout style;
 }
+
+/* ============================================================================
+   Explore Job Cards & List Rows — Entrance Scale & Tactile Hover Choreography
+   Uses animation-fill-mode: backwards so :hover/:active transforms take over
+   seamlessly the moment each card finishes entering.
+   ============================================================================ */
+@keyframes jobCardEnterScale {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.955);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jobListRowEnterScale {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.job-card-animated {
+  position: relative;
+  transform-origin: center bottom;
+  animation: jobCardEnterScale 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease;
+}
+
+.job-card-animated::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.42) 48%,
+    rgba(var(--brand-primary-rgb), 0.08) 58%,
+    transparent 82%
+  );
+  transform: translate3d(-125%, 0, 0);
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 1;
+}
+
+.dark .job-card-animated::before {
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.09) 48%,
+    rgba(var(--brand-primary-rgb), 0.16) 58%,
+    transparent 82%
+  );
+}
+
+.job-card-animated:hover,
+main.app-workspace-main article.job-card-animated:hover {
+  z-index: 2;
+  transform: translate3d(0, -4px, 0) scale(1.012);
+  border-color: rgba(var(--brand-primary-rgb), 0.46);
+  box-shadow:
+    inset 5px 5px 14px rgba(255, 255, 255, 0.98),
+    inset -4px -4px 10px rgba(164, 179, 219, 0.24),
+    0 22px 38px -14px rgba(68, 84, 146, 0.3),
+    0 8px 18px -6px rgba(var(--brand-primary-rgb), 0.18);
+}
+
+.dark .job-card-animated:hover,
+.dark main.app-workspace-main article.job-card-animated:hover {
+  z-index: 2;
+  transform: translate3d(0, -4px, 0) scale(1.012);
+  border-color: rgba(var(--brand-primary-rgb), 0.56);
+  box-shadow:
+    inset 4px 4px 12px rgba(255, 255, 255, 0.1),
+    inset -5px -5px 14px rgba(4, 7, 20, 0.72),
+    0 24px 42px -14px rgba(2, 5, 18, 0.9),
+    0 10px 22px -8px rgba(var(--brand-primary-rgb), 0.28);
+}
+
+.job-card-animated:hover::before {
+  transform: translate3d(125%, 0, 0);
+}
+
+.job-card-animated:active,
+main.app-workspace-main article.job-card-animated:active {
+  transform: translate3d(0, -1px, 0) scale(0.988);
+  transition-duration: 110ms;
+}
+
+.job-card-thumb-img {
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.job-card-animated:hover .job-card-thumb-img {
+  transform: scale(1.07);
+}
+
+.job-list-row-animated {
+  position: relative;
+  transform-origin: center left;
+  animation: jobListRowEnterScale 290ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  transition:
+    transform 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease;
+}
+
+.job-list-row-animated:hover,
+main.app-workspace-main article.job-list-row-animated:hover {
+  z-index: 2;
+  transform: translate3d(0, -2px, 0) scale(1.006);
+  border-color: rgba(var(--brand-primary-rgb), 0.45);
+  box-shadow:
+    inset 4px 4px 10px rgba(255, 255, 255, 0.95),
+    0 16px 30px -14px rgba(68, 84, 146, 0.26),
+    0 4px 12px -4px rgba(var(--brand-primary-rgb), 0.14);
+}
+
+.dark .job-list-row-animated:hover,
+.dark main.app-workspace-main article.job-list-row-animated:hover {
+  z-index: 2;
+  transform: translate3d(0, -2px, 0) scale(1.006);
+  border-color: rgba(var(--brand-primary-rgb), 0.52);
+  box-shadow:
+    inset 3px 3px 8px rgba(255, 255, 255, 0.08),
+    0 18px 34px -14px rgba(2, 5, 18, 0.85),
+    0 6px 16px -6px rgba(var(--brand-primary-rgb), 0.22);
+}
+
+.job-list-row-animated:active,
+main.app-workspace-main article.job-list-row-animated:active {
+  transform: translate3d(0, 0, 0) scale(0.992);
+  transition-duration: 100ms;
+}
+
+.job-card-cta-arrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.job-card-animated:hover .job-card-cta-arrow,
+.job-list-row-animated:hover .job-card-cta-arrow {
+  transform: translate3d(3px, 0, 0);
+}
+
+/* Stagger delays capped at 330ms so long lists stay instant and responsive */
+.job-stagger-grid > :nth-child(1) { animation-delay: 0ms; }
+.job-stagger-grid > :nth-child(2) { animation-delay: 35ms; }
+.job-stagger-grid > :nth-child(3) { animation-delay: 70ms; }
+.job-stagger-grid > :nth-child(4) { animation-delay: 105ms; }
+.job-stagger-grid > :nth-child(5) { animation-delay: 140ms; }
+.job-stagger-grid > :nth-child(6) { animation-delay: 175ms; }
+.job-stagger-grid > :nth-child(7) { animation-delay: 210ms; }
+.job-stagger-grid > :nth-child(8) { animation-delay: 245ms; }
+.job-stagger-grid > :nth-child(9) { animation-delay: 280ms; }
+.job-stagger-grid > :nth-child(10) { animation-delay: 310ms; }
+.job-stagger-grid > :nth-child(n + 11) { animation-delay: 330ms; }
+
+.job-stagger-list > :nth-child(1) { animation-delay: 0ms; }
+.job-stagger-list > :nth-child(2) { animation-delay: 28ms; }
+.job-stagger-list > :nth-child(3) { animation-delay: 56ms; }
+.job-stagger-list > :nth-child(4) { animation-delay: 84ms; }
+.job-stagger-list > :nth-child(5) { animation-delay: 112ms; }
+.job-stagger-list > :nth-child(6) { animation-delay: 140ms; }
+.job-stagger-list > :nth-child(7) { animation-delay: 168ms; }
+.job-stagger-list > :nth-child(8) { animation-delay: 196ms; }
+.job-stagger-list > :nth-child(9) { animation-delay: 224ms; }
+.job-stagger-list > :nth-child(n + 10) { animation-delay: 245ms; }
+
+html[data-card-style="flat"] .job-card-animated::before {
+  display: none;
+}
+
+html[data-card-style="flat"] .job-card-animated:hover,
+html[data-card-style="flat"] .job-list-row-animated:hover {
+  box-shadow: none;
+}
+
+html[data-tactile="off"] .job-card-animated:hover,
+html[data-tactile="off"] .job-card-animated:active,
+html[data-tactile="off"] .job-list-row-animated:hover,
+html[data-tactile="off"] .job-list-row-animated:active,
+html[data-tactile="off"] .job-card-animated:hover .job-card-thumb-img {
+  transform: none !important;
+}
+
+html[data-reduced-motion="true"] .job-card-animated,
+html[data-reduced-motion="true"] .job-list-row-animated {
+  animation: none !important;
+  transition: none !important;
+}
+
+html[data-reduced-motion="true"] .job-card-animated::before {
+  display: none !important;
+}
+
+html[data-reduced-motion="true"] .job-card-animated:hover,
+html[data-reduced-motion="true"] .job-list-row-animated:hover,
+html[data-reduced-motion="true"] .job-card-animated:hover .job-card-thumb-img,
+html[data-reduced-motion="true"] .job-card-animated:hover .job-card-cta-arrow,
+html[data-reduced-motion="true"] .job-list-row-animated:hover .job-card-cta-arrow {
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .job-card-animated,
+  .job-list-row-animated {
+    animation: none !important;
+    transition: none !important;
+  }
+  .job-card-animated::before {
+    display: none !important;
+  }
+  .job-card-animated:hover,
+  .job-list-row-animated:hover,
+  .job-card-animated:hover .job-card-thumb-img,
+  .job-card-animated:hover .job-card-cta-arrow,
+  .job-list-row-animated:hover .job-card-cta-arrow {
+    transform: none !important;
+  }
+}
+
+/* ============================================================================
+   Claymorphism Animated Skeleton Shimmer System (Compositor-Only 60fps)
+   ============================================================================ */
+@keyframes skeletonWave {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+@keyframes skeletonEnter {
+  from {
+    opacity: 0.4;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.skeleton-enter {
+  animation: skeletonEnter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.view-enter-anim {
+  animation: fadeInUp 130ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.skeleton-card {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.94) 0%, rgba(241, 245, 255, 0.92) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.94);
+  box-shadow:
+    inset 4px 4px 10px rgba(255, 255, 255, 0.95),
+    inset -4px -4px 10px rgba(164, 179, 219, 0.22),
+    0 12px 24px -14px rgba(68, 84, 146, 0.18);
+  overflow: hidden;
+  position: relative;
+}
+
+.dark .skeleton-card {
+  background: linear-gradient(155deg, rgba(33, 41, 75, 0.9) 0%, rgba(22, 28, 54, 0.92) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 3px 3px 8px rgba(255, 255, 255, 0.05),
+    inset -4px -4px 10px rgba(4, 7, 20, 0.55),
+    0 14px 28px -14px rgba(2, 5, 18, 0.72);
+}
+
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(203, 213, 238, 0.55);
+}
+
+.dark .skeleton-shimmer {
+  background-color: rgba(51, 65, 102, 0.55);
+}
+
+.skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-100%, 0, 0);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.65) 45%,
+    rgba(var(--brand-primary-rgb), 0.12) 60%,
+    transparent 100%
+  );
+  animation: skeletonWave 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+.dark .skeleton-shimmer::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.12) 45%,
+    rgba(var(--brand-primary-rgb), 0.22) 60%,
+    transparent 100%
+  );
+}
+
+html[data-card-style="flat"] .skeleton-card {
+  background: #ffffff;
+  box-shadow: none;
+  border-color: #e2e8f0;
+}
+
+html.dark[data-card-style="flat"] .skeleton-card {
+  background: #0f172a;
+  box-shadow: none;
+  border-color: #1e293b;
+}
+
+html[data-reduced-motion="true"] .skeleton-shimmer::after,
+html[data-reduced-motion="true"] .skeleton-enter,
+html[data-reduced-motion="true"] .view-enter-anim {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-shimmer::after,
+  .skeleton-enter,
+  .view-enter-anim {
+    animation: none !important;
+  }
+}
+
+/* Keep sticky sidebar cleanly bounded on shorter screens */
+aside.app-desktop-sidebar {
+  overflow-y: auto;
+  overflow-x: hidden;
+  z-index: 30;
+}
+
 

@@ -482,11 +482,11 @@ export const SheetDataManager: React.FC<SheetDataManagerProps> = ({
         {/* Sheet Selector Strip */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
           {loadingList && collections.length === 0 ? (
-            <div className="flex gap-2">
+            <div role="status" aria-busy="true" aria-label="Loading sheets" className="flex gap-2">
               {[1, 2, 3, 4].map((i) => (
                 <div
                   key={i}
-                  className="h-9 w-28 rounded-xl bg-slate-100 dark:bg-slate-800 animate-pulse"
+                  className="h-9 w-28 rounded-xl skeleton-shimmer shrink-0"
                 />
               ))}
             </div>
@@ -665,11 +665,11 @@ export const SheetDataManager: React.FC<SheetDataManagerProps> = ({
 
         {/* Data Table */}
         {loadingRows ? (
-          <div className="space-y-2 py-2">
-            {[1, 2, 3, 4].map((i) => (
+          <div role="status" aria-busy="true" aria-label="Loading rows" className="space-y-2 py-2">
+            {[1, 2, 3, 4, 5].map((i) => (
               <div
                 key={i}
-                className="h-10 rounded-lg bg-slate-100 dark:bg-slate-800/80 animate-pulse"
+                className="h-10 rounded-xl skeleton-shimmer"
               />
             ))}
           </div>

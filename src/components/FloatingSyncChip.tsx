@@ -102,7 +102,7 @@ export const FloatingSyncChip: React.FC<FloatingSyncChipProps> = ({
   return (
     <OverlayPortal lockScroll={false} countsAsOverlay={false}>
       <div
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-5 right-3 md:right-5 z-40 pointer-events-none max-w-[calc(100vw-1.5rem)]"
+        className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] md:bottom-5 right-3 md:right-5 z-[36] pointer-events-none max-w-[calc(100vw-1.5rem)]"
       >
         <button
           type="button"

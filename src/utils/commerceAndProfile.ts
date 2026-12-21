@@ -18,6 +18,7 @@ import type {
   Transaction,
   UserRole,
   VerificationStatus,
+  WalletPaymentRecord,
 } from '../types';
 import { getBootstrapAdminEmail } from '../types';
 
@@ -602,6 +603,7 @@ export const DEFAULT_COMMERCE_CONFIG: PlatformCommerceConfig = {
   referralL2Percent: 2,
   referralL3Percent: 1,
   referredUserBonusPercent: 5,
+  enableJobFees: true,
   jobAcceptanceFeePercent: 2,
   controllerCoupon: {
     code: 'WELCOME20',
@@ -679,6 +681,7 @@ export function mergeCommerceConfig(partial?: Partial<PlatformCommerceConfig> | 
         Number(partial.referredUserBonusPercent ?? DEFAULT_COMMERCE_CONFIG.referredUserBonusPercent)
       )
     ),
+    enableJobFees: partial.enableJobFees !== false,
     jobAcceptanceFeePercent: Math.min(
       50,
       Math.max(0, Number(partial.jobAcceptanceFeePercent ?? DEFAULT_COMMERCE_CONFIG.jobAcceptanceFeePercent))
@@ -764,6 +767,11 @@ export function parseCommerceConfigFromPublicConfig(
       publicConfig.COMMERCE_REFERRED_BONUS_PCT !== ''
         ? Number(publicConfig.COMMERCE_REFERRED_BONUS_PCT)
         : local.referredUserBonusPercent,
+    enableJobFees:
+      publicConfig.COMMERCE_ENABLE_JOB_FEES !== undefined &&
+      publicConfig.COMMERCE_ENABLE_JOB_FEES !== ''
+        ? String(publicConfig.COMMERCE_ENABLE_JOB_FEES).toLowerCase() !== 'false'
+        : local.enableJobFees !== false,
     jobAcceptanceFeePercent:
       publicConfig.COMMERCE_JOB_FEE_PCT !== undefined && publicConfig.COMMERCE_JOB_FEE_PCT !== ''
         ? Number(publicConfig.COMMERCE_JOB_FEE_PCT)
@@ -772,6 +780,18 @@ export function parseCommerceConfigFromPublicConfig(
     subscriptionPlans: plans,
     subscriptionControl,
   });
+}
+
+export function areJobChargesEnabled(config?: PlatformCommerceConfig | null): boolean {
+  return config?.enableJobFees !== false;
+}
+
+export function resolveEffectiveJobFeePercent(config?: PlatformCommerceConfig | null): number {
+  if (!areJobChargesEnabled(config)) return 0;
+  return Math.min(
+    50,
+    Math.max(0, Number(config?.jobAcceptanceFeePercent ?? DEFAULT_COMMERCE_CONFIG.jobAcceptanceFeePercent) || 0)
+  );
 }
 
 export function validateControllerCoupon(
@@ -1333,7 +1353,7 @@ export function checkEmployerJobPostAadhaar(
       title: 'Aadhaar Re-Verification Required',
       description: `Your previous Aadhaar KYC was rejected${
         privateUser?.verificationNote ? `: "${privateUser.verificationNote}"` : ''
-      }. Upload clear Aadhaar Front & Back images and get Admin approval before posting a job.`,
+      }. Upload a clear Aadhaar Front photo (Back optional) and get Admin approval before posting a job.`,
       ctaLabel: 'Re-upload Aadhaar KYC',
     };
   }
@@ -1344,7 +1364,7 @@ export function checkEmployerJobPostAadhaar(
       hasAadhaarDoc: false,
       title: 'Admin-Approved Aadhaar Mandatory to Post Jobs',
       description:
-        'Your account does not have an Aadhaar document verified by Admin yet. Submit your 12-digit Aadhaar (Front & Back) in KYC Vault and get Admin approval to post jobs.',
+        'Your account does not have an Aadhaar document verified by Admin yet. Submit your 12-digit Aadhaar (Front photo, Back optional) in KYC Vault and get Admin approval to post jobs.',
       ctaLabel: 'Add Aadhaar KYC Now',
     };
   }
@@ -1696,12 +1716,183 @@ export function reconcileReferralTransactions(
   });
 }
 
+export function deduplicateTransactions(transactions: Transaction[]): Transaction[] {
+  if (!Array.isArray(transactions) || transactions.length === 0) return [];
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const out: Transaction[] = [];
+
+  for (const tx of transactions) {
+    if (!tx) continue;
+    const id = String(tx.id || '').trim();
+    if (id && seenIds.has(id)) continue;
+
+    const ref = String(tx.reference || '').trim().toUpperCase();
+    const roundedAmt = Math.round((Number(tx.amount) || 0) * 100);
+    const dedupKey = ref
+      ? `${tx.type}|${tx.fromUid || ''}|${tx.toUid || ''}|${roundedAmt}|${ref}`
+      : '';
+    if (dedupKey && seenKeys.has(dedupKey)) continue;
+
+    if (id) seenIds.add(id);
+    if (dedupKey) seenKeys.add(dedupKey);
+    out.push(tx);
+  }
+  return out;
+}
+
+/**
+ * Reconciles approved `wallet_topup` payment requests and completed `wallet_topup`
+ * wallet payments into the user's ledger if the backend Sheet/Firestore `Transactions`
+ * list has not synced that deposit entry yet—preventing the wallet balance from showing ₹0
+ * after Admin approval.
+ */
+export function reconcileApprovedTopupTransactions(
+  uid: string,
+  transactions: Transaction[],
+  paymentRequests?: PaymentVerificationRequest[],
+  walletPayments?: WalletPaymentRecord[]
+): Transaction[] {
+  const cleanTxs = deduplicateTransactions(Array.isArray(transactions) ? transactions : []);
+  if (!uid) return cleanTxs;
+
+  const synthesized: Transaction[] = [];
+  const existingDeposits = cleanTxs.filter(
+    (tx) =>
+      tx &&
+      (tx.type === 'deposit' || tx.type === 'admin_credit') &&
+      tx.toUid === uid &&
+      tx.status === 'completed'
+  );
+
+  const hasMatchingDeposit = (
+    amount: number,
+    refCandidates: string[],
+    timeIso?: string
+  ): boolean => {
+    const cleanRefs = refCandidates
+      .map((r) => String(r || '').trim().toUpperCase())
+      .filter((r) => r.length >= 4);
+    const targetMs = timeIso ? Date.parse(timeIso) : NaN;
+
+    return existingDeposits.some((tx) => {
+      const txRef = String(tx.reference || '').trim().toUpperCase();
+      const txLabel = String(tx.label || '').trim().toUpperCase();
+      const txId = String(tx.id || '').trim().toUpperCase();
+      if (
+        cleanRefs.some(
+          (r) =>
+            (txRef && (txRef === r || txRef.includes(r) || r.includes(txRef))) ||
+            (txLabel && txLabel.includes(r)) ||
+            (txId && txId.includes(r))
+        )
+      ) {
+        return true;
+      }
+      const txAmt = Math.round((Number(tx.amount) || 0) * 100) / 100;
+      if (Math.abs(txAmt - amount) <= 0.01 && !Number.isNaN(targetMs)) {
+        const txMs = Date.parse(tx.createdAt || tx.updatedAt || '');
+        if (!Number.isNaN(txMs) && Math.abs(txMs - targetMs) <= 10 * 60 * 1000) {
+          return true;
+        }
+      }
+      return false;
+    });
+  };
+
+  if (Array.isArray(paymentRequests)) {
+    const seenReqIds = new Set<string>();
+    for (const req of paymentRequests) {
+      if (
+        !req ||
+        req.uid !== uid ||
+        req.purpose !== 'wallet_topup' ||
+        req.status !== 'approved'
+      ) {
+        continue;
+      }
+      if (seenReqIds.has(req.id)) continue;
+      seenReqIds.add(req.id);
+
+      const amount = Math.round((Number(req.finalAmount) || 0) * 100) / 100;
+      if (amount <= 0) continue;
+
+      const utrClean = String(req.utrNumber || '').trim();
+      const utrRef = utrClean ? `UTR-${utrClean.slice(-8).toUpperCase()}` : '';
+      const reqRef = `REQ-${req.id.slice(-8).toUpperCase()}`;
+      const matched = hasMatchingDeposit(
+        amount,
+        [utrRef, utrClean, reqRef, req.id],
+        req.reviewedAt || req.createdAt
+      );
+      if (matched) continue;
+
+      synthesized.push({
+        id: `tx_topup_${req.id}`,
+        fromUid: 'upi_topup',
+        toUid: uid,
+        participantIds: [uid],
+        type: 'deposit',
+        method: 'upi',
+        amount,
+        status: 'completed',
+        reference: utrRef || reqRef,
+        label: utrClean
+          ? `UPI Wallet Top-Up Approved (UTR: ${utrClean})`
+          : 'UPI Wallet Top-Up Approved',
+        createdAt: req.reviewedAt || req.createdAt || new Date().toISOString(),
+        updatedAt: req.reviewedAt || req.createdAt || new Date().toISOString(),
+      });
+    }
+  }
+
+  if (Array.isArray(walletPayments)) {
+    for (const wp of walletPayments) {
+      if (
+        !wp ||
+        wp.recipientUid !== uid ||
+        wp.purpose !== 'wallet_topup' ||
+        wp.status !== 'completed'
+      ) {
+        continue;
+      }
+      const amount = Math.round((Number(wp.amount) || 0) * 100) / 100;
+      if (amount <= 0) continue;
+      const wpRef = String(wp.reference || wp.id || '').trim().toUpperCase();
+      if (hasMatchingDeposit(amount, [wpRef, wp.id], wp.createdAt)) continue;
+      synthesized.push({
+        id: `tx_wp_${wp.id}`,
+        fromUid: wp.payerUid || 'upi_topup',
+        toUid: uid,
+        participantIds: [uid],
+        type: 'deposit',
+        method: 'wallet',
+        amount,
+        status: 'completed',
+        reference: wpRef || `WP-${wp.id.slice(-8).toUpperCase()}`,
+        label: wp.note || 'Wallet Top-Up Credited',
+        createdAt: wp.createdAt || new Date().toISOString(),
+        updatedAt: wp.createdAt || new Date().toISOString(),
+      });
+    }
+  }
+
+  if (synthesized.length === 0) return cleanTxs;
+
+  return deduplicateTransactions([...synthesized, ...cleanTxs]).sort((a, b) => {
+    const am = Date.parse(a.createdAt || a.updatedAt || '') || 0;
+    const bm = Date.parse(b.createdAt || b.updatedAt || '') || 0;
+    return bm - am;
+  });
+}
+
 export function computeWalletMetrics(
   uid: string,
   transactions: Transaction[],
   referralCommissions?: ReferralCommissionRecord[],
   paymentRequests?: PaymentVerificationRequest[],
-  instantTransfers?: InstantReferralTransferRecord[]
+  instantTransfers?: InstantReferralTransferRecord[],
+  walletPayments?: WalletPaymentRecord[]
 ): WalletMetrics {
   if (!uid) {
     return {
@@ -1712,9 +1903,15 @@ export function computeWalletMetrics(
       pendingWithdrawalHold: 0,
     };
   }
-  const reconciledTxs = reconcileReferralTransactions(
+  const topupReconciledTxs = reconcileApprovedTopupTransactions(
     uid,
     transactions,
+    paymentRequests,
+    walletPayments
+  );
+  const reconciledTxs = reconcileReferralTransactions(
+    uid,
+    topupReconciledTxs,
     referralCommissions,
     instantTransfers
   );
@@ -2496,7 +2693,9 @@ export function collectUserKycDocuments(
 
   for (const doc of user.kycDocuments || []) {
     if (!doc) continue;
-    const dType = String(doc.docType || 'ID').toUpperCase().replace('_', ' ');
+    const dType = doc.customLabel
+      ? doc.customLabel.trim().toUpperCase()
+      : String(doc.docType || 'ID').toUpperCase().replace(/_/g, ' ');
     const dFront = doc.frontUrl || (doc.frontFileId ? resolveDriveUrl(doc.frontFileId) : '');
     const dBack = doc.backUrl || (doc.backFileId ? resolveDriveUrl(doc.backFileId) : '');
     if (dFront) {

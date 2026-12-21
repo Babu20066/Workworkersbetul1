@@ -22,7 +22,7 @@ export interface JobWorkPhoto {
 }
 
 export type JobStatus = 'open' | 'assigned' | 'in_progress' | 'completed' | 'paused' | 'cancelled';
-export type EscrowStatus = 'unfunded' | 'funded' | 'released' | 'disputed' | 'refunded';
+export type EscrowStatus = 'unfunded' | 'funded' | 'released' | 'disputed' | 'refunded' | 'waived';
 export type ApplicationStatus = 'pending' | 'accepted' | 'rejected' | 'completed' | 'withdrawn';
 export type TransactionType =
   | 'deposit'
@@ -140,11 +140,23 @@ export type SidebarStyle =
   | 'minimal_rail';
 export type CoverTheme = 'saffron' | 'indigo' | 'emerald' | 'teal' | 'rose' | 'slate';
 export type LanguageCode = 'en' | 'hi' | 'hinglish' | 'mr' | 'es' | 'ar';
-export type IdDocType = 'none' | 'aadhaar' | 'pan' | 'gst' | 'trade_license' | 'passport';
+export type IdDocType =
+  | 'none'
+  | 'aadhaar'
+  | 'pan'
+  | 'voter_id'
+  | 'driving_license'
+  | 'passport'
+  | 'gst'
+  | 'trade_license'
+  | 'udyam'
+  | 'bank_passbook'
+  | 'other';
 
 export interface KycDocumentItem {
   id: string;
   docType: Exclude<IdDocType, 'none'>;
+  customLabel?: string;
   docNumberMasked: string;
   idLastFour: string;
   frontFileId?: string;
@@ -154,7 +166,14 @@ export interface KycDocumentItem {
   note?: string;
   isPrimary: boolean;
   lockState: 'temporary' | 'permanent';
+  reviewPending?: boolean;
   addedAt: string;
+  submittedAt?: string;
+  reviewedAt?: string;
+  approvedAt?: string;
+  rejectedAt?: string;
+  reviewedBy?: string;
+  rejectionReason?: string;
 }
 
 export interface AppAppearanceDefaults {
@@ -282,12 +301,68 @@ export interface PlatformCommerceConfig {
   referralL2Percent: number;
   referralL3Percent: number;
   referredUserBonusPercent: number;
+  enableJobFees?: boolean;
   jobAcceptanceFeePercent: number;
   controllerCoupon: ControllerCouponConfig;
   subscriptionPlans: SubscriptionPlan[];
   subscriptionControl?: SubscriptionControlConfig;
   updatedAt?: string;
   updatedBy?: string;
+}
+
+export interface StorageBucketStats {
+  label: string;
+  recordsCount: number;
+  mediaCount: number;
+  textBytes: number;
+  mediaBytes: number;
+  totalBytes: number;
+  details: Record<string, number>;
+}
+
+export interface StorageBreakdownReport {
+  generatedAt: string;
+  firebase: StorageBucketStats;
+  sheets: StorageBucketStats;
+  drive: StorageBucketStats;
+  combinedBytes: number;
+  inactiveOneYearUsersCount: number;
+  inactiveOneYearUserUids: string[];
+  adminProtectedCount: number;
+}
+
+export interface InactiveCleanupResult {
+  success: boolean;
+  cutoffIso: string;
+  deletedUsersCount: number;
+  deletedUserUids: string[];
+  deletedDriveFilesCount: number;
+  freedEstimatedBytes: number;
+  skippedAdminsCount: number;
+  sources: {
+    firebase: boolean;
+    sheets: boolean;
+    drive: boolean;
+  };
+  errors: string[];
+}
+
+export interface HyperResetResult {
+  success: boolean;
+  executedAt: string;
+  deletedCounts: {
+    firebaseDocs: number;
+    rtdbCleared: boolean;
+    sheetRows: number;
+    driveFiles: number;
+  };
+  preserved: {
+    adminEmails: string[];
+    adminUids: string[];
+    keptAppSettings: boolean;
+    keptApiConfig: boolean;
+  };
+  errors: string[];
 }
 
 export type PaymentRequestPurpose = 'wallet_topup' | 'subscription' | 'withdrawal_request';
@@ -785,6 +860,12 @@ export interface PrivateUser {
   defaultMapView?: DefaultMapView;
   language?: LanguageCode;
   pushEnabled?: boolean;
+  pinHash?: string;
+  pinSalt?: string;
+  hasPin?: boolean;
+  pinSetAt?: string;
+  walletBalance?: number;
+  qualifications?: QualificationRecord[];
   lastLoginAt?: string;
   lastWorkAt?: string;
   extra?: Record<string, unknown>;
@@ -1080,10 +1161,12 @@ export const ASSETS = {
   mascotAvatar: '/src/assets/images/anime_clay_wallet_mascot_1797517996993.jpg',
 } as const;
 
+export const DEFAULT_PRIME_ADMIN_EMAIL = 'partebhupendra8989@gmail.com';
+
 export const BOOTSTRAP_ADMIN_EMAIL = (
   (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_PRIME_ADMIN_EMAIL ||
-  ''
-).trim();
+  DEFAULT_PRIME_ADMIN_EMAIL
+).trim().toLowerCase();
 
 let runtimePrimeAdminEmailOverride = '';
 
@@ -1092,7 +1175,9 @@ export function setRuntimePrimeAdminEmail(email?: string | null): void {
 }
 
 export function getBootstrapAdminEmail(): string {
-  return (runtimePrimeAdminEmailOverride || BOOTSTRAP_ADMIN_EMAIL).trim().toLowerCase();
+  return (runtimePrimeAdminEmailOverride || BOOTSTRAP_ADMIN_EMAIL || DEFAULT_PRIME_ADMIN_EMAIL)
+    .trim()
+    .toLowerCase();
 }
 
 export const FIELD_LIMITS = {

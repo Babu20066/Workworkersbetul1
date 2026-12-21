@@ -222,6 +222,7 @@ interface PostJobModalProps {
   profile: PublicProfile | null;
   employerDefaultPhone?: string;
   availableBalance: number;
+  enableJobFees?: boolean;
   isOnline: boolean;
   isDark: boolean;
   languageCode: string;
@@ -299,6 +300,7 @@ export const PostJobModal: React.FC<PostJobModalProps> = ({
   profile,
   employerDefaultPhone = '',
   availableBalance,
+  enableJobFees = true,
   isOnline,
   isDark,
   languageCode,
@@ -914,10 +916,11 @@ export const PostJobModal: React.FC<PostJobModalProps> = ({
     }
   };
 
+  const chargesActive = enableJobFees !== false;
   const safeMin = Number.isFinite(minWage) ? Math.max(50, Math.round(minWage)) : 50;
   const effectiveMax = Number.isFinite(maxWage) && maxWage > 0 ? Math.round(maxWage) : safeMin;
   const previewWageRange = buildWageRange(safeMin, Math.max(safeMin, effectiveMax), payUnit);
-  const needsTopUp = !isEditing && fundEscrowNow && availableBalance < safeMin;
+  const needsTopUp = chargesActive && !isEditing && fundEscrowNow && availableBalance < safeMin;
   const parsedSkills = skillsText
     .split(',')
     .map((s) => s.trim())
@@ -1126,7 +1129,7 @@ export const PostJobModal: React.FC<PostJobModalProps> = ({
       if (isEditing && editingJob && onUpdateJob) {
         await onUpdateJob(editingJob.id, payload);
       } else {
-        await onSubmitJob({ ...payload, fundEscrowNow });
+        await onSubmitJob({ ...payload, fundEscrowNow: chargesActive ? fundEscrowNow : false });
       }
       setConfirmPublishOpen(false);
       clearFormDraft(profile?.uid, draftFormId);
@@ -2363,35 +2366,45 @@ export const PostJobModal: React.FC<PostJobModalProps> = ({
 
                 {/* Escrow Pre-Funding Card */}
                 {!isEditing && (
-                  <section className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/55 dark:bg-emerald-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <label className="flex items-start gap-3 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={fundEscrowNow}
-                        onChange={(e) => setFundEscrowNow(e.target.checked)}
-                        className="mt-1 w-4 h-4 rounded border-emerald-400"
-                      />
-                      <div>
-                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                          <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                          Pre-fund Escrow ({formatINR(safeMin)}) for priority verified responses
+                  chargesActive ? (
+                    <section className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/55 dark:bg-emerald-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <label className="flex items-start gap-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={fundEscrowNow}
+                          onChange={(e) => setFundEscrowNow(e.target.checked)}
+                          className="mt-1 w-4 h-4 rounded border-emerald-400"
+                        />
+                        <div>
+                          <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            Pre-fund Escrow ({formatINR(safeMin)}) for priority verified responses
+                          </div>
+                          <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                            Available wallet balance: {formatINR(availableBalance)}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono tabular-nums mt-0.5">
-                          Available wallet balance: {formatINR(availableBalance)}
-                        </div>
-                      </div>
-                    </label>
+                      </label>
 
-                    {needsTopUp && (
-                      <button
-                        type="button"
-                        onClick={onOpenTopUp}
-                        className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold rounded-xl border border-orange-500 bg-white dark:bg-slate-900 text-orange-700 dark:text-orange-400 hover:bg-orange-50 dark:hover:bg-orange-950/40 whitespace-nowrap shrink-0"
-                      >
-                        Add Funds Now
-                      </button>
-                    )}
-                  </section>
+                      {needsTopUp && (
+                        <button
+                          type="button"
+                          onClick={onOpenTopUp}
+                          className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold rounded-xl border border-orange-500 bg-white dark:bg-slate-900 text-orange-700 dark:text-orange-400 hover:bg-orange-50 dark:hover:bg-orange-950/40 whitespace-nowrap shrink-0"
+                        >
+                          Add Funds Now
+                        </button>
+                      )}
+                    </section>
+                  ) : (
+                    <section className="rounded-2xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/20 p-4 flex items-center gap-3">
+                      <ShieldCheck className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <div className="text-xs text-slate-700 dark:text-slate-200">
+                        <strong className="text-slate-900 dark:text-white">Free Job Posting Mode Active:</strong>{' '}
+                        Admin has waived job charges &amp; escrow locks — you can post and hire workers even with ₹0 Wallet balance.
+                      </div>
+                    </section>
+                  )
                 )}
 
                 {/* Ready-to-Publish Summary Card */}
@@ -2514,7 +2527,7 @@ export const PostJobModal: React.FC<PostJobModalProps> = ({
             aria-modal="true"
             aria-labelledby="confirm-post-job-title"
             onClick={() => !submitting && setConfirmPublishOpen(false)}
-            className="fixed inset-0 z-[130] bg-slate-950/70 p-4 flex items-center justify-center"
+            className={`fixed inset-0 ${OVERLAY_Z.workspaceConfirm} bg-slate-950/70 p-4 flex items-center justify-center`}
           >
             <div
               onClick={(e) => e.stopPropagation()}

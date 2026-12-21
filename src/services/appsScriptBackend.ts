@@ -1,8 +1,30 @@
 import appsScriptCode from '../../apps-script/Code.gs?raw';
 import {
+  cleanupOneYearInactiveUsersInFirestore,
+  deleteDriveMediaRecordFromFirestore,
+  fetchFirestoreStorageStats,
+  getCurrentFirebaseUser,
+  getFirebaseBridgeConfig,
+  hyperResetFirestoreAndRtdb,
   isFirebaseConfigured,
+  listFirestoreCoAdmins,
+  registerCoAdminInFirestore,
   saveAppAppearanceDefaultsToFirestore,
+  saveCommerceConfigToFirestore,
+  syncDriveMediaRecordToFirestore,
+  updateCoAdminStatusInFirestore,
 } from './firebaseService';
+import {
+  buildStorageBreakdownReport,
+  findOneYearInactiveUsers,
+  isAdminProtectedAccount,
+} from '../utils/adminStorageAndReset';
+import {
+  SESSION_STORAGE_STARTED_KEY,
+  isSessionExpired,
+  isSessionExpiredError,
+  isTransientTokenVerifyError,
+} from '../utils/sessionPolicy';
 import {
   ASSETS,
   BOOTSTRAP_ADMIN_EMAIL,
@@ -35,7 +57,9 @@ import {
   type DynamicCollectionMeta,
   type DynamicRecord,
   type HeaderStyle,
+  type HyperResetResult,
   type IdDocType,
+  type InactiveCleanupResult,
   type Job,
   type JobCategory,
   type JobWorkPhoto,
@@ -56,6 +80,7 @@ import {
   type RegisteredAdmin,
   type Review,
   type SidebarStyle,
+  type StorageBreakdownReport,
   type StorageCategoryBreakdown,
   type TextStylePreset,
   type ThemeMode,
@@ -162,7 +187,57 @@ export interface CachedAuthSession {
   user: AuthUser | null;
   publicProfile: PublicProfile | null;
   privateUser: PrivateUser | null;
+  sessionStartedAt?: string;
   updatedAt: string;
+}
+
+let sessionExpiredHandler: (() => void) | null = null;
+let lastSessionExpiredNotifyMs = 0;
+
+export function setSessionExpiredHandler(handler: (() => void) | null): void {
+  sessionExpiredHandler = handler;
+}
+
+export function markSessionStartedNow(): string {
+  const iso = new Date().toISOString();
+  try {
+    localStorage.setItem(SESSION_STORAGE_STARTED_KEY, iso);
+  } catch {
+    // Ignore storage errors
+  }
+  return iso;
+}
+
+export function getSessionStartedAt(): string | null {
+  try {
+    const stored = localStorage.getItem(SESSION_STORAGE_STARTED_KEY);
+    if (stored) return stored;
+    const snap = getCachedAuthSessionSnapshot();
+    if (snap?.sessionStartedAt) return snap.sessionStartedAt;
+    if (snap?.updatedAt) return snap.updatedAt;
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
+export function clearSessionStartedAt(): void {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_STARTED_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function notifySessionExpiredOnce(): void {
+  const now = Date.now();
+  if (now - lastSessionExpiredNotifyMs < 5000) return;
+  lastSessionExpiredNotifyMs = now;
+  try {
+    sessionExpiredHandler?.();
+  } catch {
+    // Never crash callers on auto-logout callback
+  }
 }
 
 let memorySessionToken: string | null = (() => {
@@ -214,6 +289,10 @@ export function getCachedAuthSessionSnapshot(): CachedAuthSession | null {
     if (!parsed || typeof parsed.token !== 'string' || !parsed.token || typeof parsed.uid !== 'string' || !parsed.uid) {
       return null;
     }
+    const startedRef = parsed.sessionStartedAt || parsed.updatedAt || '';
+    if (startedRef && isSessionExpired(startedRef)) {
+      return null;
+    }
     return {
       token: parsed.token,
       uid: parsed.uid,
@@ -221,6 +300,7 @@ export function getCachedAuthSessionSnapshot(): CachedAuthSession | null {
       user: parsed.user || null,
       publicProfile: parsed.publicProfile || null,
       privateUser: parsed.privateUser || null,
+      sessionStartedAt: parsed.sessionStartedAt || parsed.updatedAt || new Date().toISOString(),
       updatedAt: parsed.updatedAt || new Date().toISOString(),
     };
   } catch {
@@ -306,13 +386,15 @@ async function persistDurableAuthSession(params: {
   publicProfile: PublicProfile | null;
   privateUser: PrivateUser | null;
 }): Promise<void> {
+  const startedAt = markSessionStartedNow();
   const snapshot: CachedAuthSession = {
     token: params.token,
     uid: params.uid,
     user: params.user,
     publicProfile: params.publicProfile,
     privateUser: sanitizePrivateUserForCache(params.privateUser),
-    updatedAt: new Date().toISOString(),
+    sessionStartedAt: startedAt,
+    updatedAt: startedAt,
   };
   memorySessionToken = params.token;
   try {
@@ -331,7 +413,8 @@ export function syncAuthSessionSnapshot(params: {
   publicProfile: PublicProfile | null;
   privateUser: PrivateUser | null;
 }): void {
-  const token = memorySessionToken || getCachedAuthSessionSnapshot()?.token;
+  const existing = getCachedAuthSessionSnapshot();
+  const token = memorySessionToken || existing?.token;
   if (!token || !params.user?.uid) return;
   const snapshot: CachedAuthSession = {
     token,
@@ -339,6 +422,7 @@ export function syncAuthSessionSnapshot(params: {
     user: params.user,
     publicProfile: params.publicProfile,
     privateUser: sanitizePrivateUserForCache(params.privateUser),
+    sessionStartedAt: existing?.sessionStartedAt || getSessionStartedAt() || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
   try {
@@ -351,6 +435,7 @@ export function syncAuthSessionSnapshot(params: {
 
 async function clearDurableAuthSession(): Promise<void> {
   memorySessionToken = null;
+  clearSessionStartedAt();
   try {
     localStorage.removeItem(DURABLE_SESSION_KEY);
   } catch {
@@ -424,7 +509,27 @@ export function setSessionToken(token: string | null) {
 }
 
 export function isLiveAppsScriptSession(): boolean {
-  return Boolean(getAppsScriptUrl() && memorySessionToken && !memorySessionToken.startsWith('local_'));
+  if (!getAppsScriptUrl()) return false;
+  if (memorySessionToken && !memorySessionToken.startsWith('local_')) return true;
+  return Boolean(getCurrentFirebaseUser());
+}
+
+let hasWarnedGoogleAuthBridge = false;
+export function isGoogleAuthBridgePendingError(err: unknown): boolean {
+  if (memorySessionToken && !memorySessionToken.startsWith('local_')) return false;
+  if (!getCurrentFirebaseUser()) return false;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /Unauthorized: please sign in again|FIREBASE_API_KEY|Google sign-in token/i.test(msg);
+}
+
+function warnGoogleAuthBridgePending(err: unknown) {
+  if (hasWarnedGoogleAuthBridge) return;
+  hasWarnedGoogleAuthBridge = true;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  console.warn(
+    '[AppsScript] Google Sign-In bridge awaiting Code.gs redeploy or FIREBASE_API_KEY Script Property; using Firestore/local fallback:',
+    msg
+  );
 }
 
 export function isLocalFallbackWithRemoteSheet(): boolean {
@@ -558,7 +663,9 @@ function getBackoffDelayMs(attempt: number): number {
   return base + jitter;
 }
 
-async function callAppsScript<T extends { ok: boolean; error?: string; retryable?: boolean }>(
+async function callAppsScript<
+  T extends { ok: boolean; error?: string; retryable?: boolean; code?: string; sessionExpired?: boolean }
+>(
   action: string,
   payload: Record<string, unknown> = {},
   urlOverride?: string
@@ -569,6 +676,16 @@ async function callAppsScript<T extends { ok: boolean; error?: string; retryable
   }
 
   let lastError: Error | null = null;
+  let firebaseIdToken = '';
+  let didForceRefreshToken = false;
+  const fbUser = getCurrentFirebaseUser();
+  if (fbUser) {
+    try {
+      firebaseIdToken = await fbUser.getIdToken();
+    } catch {
+      firebaseIdToken = '';
+    }
+  }
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
@@ -582,6 +699,7 @@ async function callAppsScript<T extends { ok: boolean; error?: string; retryable
         body: JSON.stringify({
           action,
           token: memorySessionToken || '',
+          ...(firebaseIdToken ? { firebaseIdToken } : {}),
           controllerToken: memoryControllerToken || '',
           payload,
         }),
@@ -608,6 +726,41 @@ async function callAppsScript<T extends { ok: boolean; error?: string; retryable
       }
 
       if (!data.ok) {
+        const isExpired =
+          Boolean(data.sessionExpired) ||
+          isSessionExpiredError(data.error, data.code);
+        const isTransientTokenErr = isTransientTokenVerifyError(data.error);
+
+        // If a Google/Firebase ID token expired or verification failed transiently,
+        // force-refresh the token once transparently and retry immediately.
+        if (
+          (isExpired || isTransientTokenErr) &&
+          fbUser &&
+          !didForceRefreshToken &&
+          action !== 'health'
+        ) {
+          didForceRefreshToken = true;
+          try {
+            firebaseIdToken = await fbUser.getIdToken(true);
+            if (isTransientTokenErr) {
+              await sleep(350);
+            }
+            continue;
+          } catch {
+            // Fall through to auto-logout / error handling below
+          }
+        }
+
+        // Strict 1-week session expiration or unrecoverable expired token -> auto logout
+        if (isExpired && action !== 'auth_check' && action !== 'health') {
+          const startedAt = getSessionStartedAt();
+          if (startedAt && isSessionExpired(startedAt)) {
+            notifySessionExpiredOnce();
+          } else if (String(data.code || '').toUpperCase() === 'SESSION_EXPIRED' && !fbUser) {
+            notifySessionExpiredOnce();
+          }
+        }
+
         if (data.retryable && attempt < MAX_RETRIES) {
           await sleep(getBackoffDelayMs(attempt));
           continue;
@@ -629,6 +782,33 @@ async function callAppsScript<T extends { ok: boolean; error?: string; retryable
   }
 
   throw lastError || new Error('Apps Script server is temporarily busy. Please try again.');
+}
+
+export async function sendAppsScriptEmailNotification(params: {
+  recipientUid: string;
+  to?: string;
+  subject: string;
+  text: string;
+  html: string;
+  eventKey?: string;
+}): Promise<boolean> {
+  if (!getAppsScriptUrl()) return false;
+  try {
+    const res = await callAppsScript<{ ok: boolean; sent?: boolean }>(
+      'send_notification_email',
+      {
+        recipientUid: params.recipientUid,
+        ...(params.to ? { to: params.to } : {}),
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+        ...(params.eventKey ? { eventKey: params.eventKey } : {}),
+      }
+    );
+    return Boolean(res.ok && res.sent);
+  } catch {
+    return false;
+  }
 }
 
 export async function testAppsScriptConnection(urlOverride?: string): Promise<{
@@ -2321,6 +2501,11 @@ export async function updateUserProfile(
     phone: string;
     fullAddress: string;
     upiId: string;
+    email: string;
+    pinHash: string;
+    pinSalt: string;
+    hasPin: boolean;
+    pinSetAt: string;
     themeMode: ThemeMode;
     accentTheme: AccentTheme;
     layoutDensity: LayoutDensity;
@@ -2345,8 +2530,13 @@ export async function updateUserProfile(
     const safePrivate = privateUpdates ? { ...privateUpdates } : {};
     delete safePublic.role;
     delete safePrivate.role;
-    await callAppsScript('update_profile', { publicUpdates: safePublic, privateUpdates: safePrivate });
-    return;
+    try {
+      await callAppsScript('update_profile', { publicUpdates: safePublic, privateUpdates: safePrivate });
+      return;
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
   }
   const db = loadLocalDb();
   let user = db.users.find((u) => u.uid === uid);
@@ -2507,7 +2697,7 @@ export async function saveKycDocuments(params: {
   }
   const primary = deduped.find((d) => d.isPrimary) || deduped[0];
 
-  if (getAppsScriptUrl()) {
+  if (isLiveAppsScriptSession()) {
     try {
       await callAppsScript('save_kyc_documents', {
         ...params,
@@ -2515,16 +2705,20 @@ export async function saveKycDocuments(params: {
       });
       return;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!/Unknown action/i.test(msg)) {
-        throw err;
+      if (isGoogleAuthBridgePendingError(err)) {
+        warnGoogleAuthBridgePending(err);
+      } else {
+        const msg = err instanceof Error ? err.message : '';
+        if (!/Unknown action/i.test(msg)) {
+          throw err;
+        }
+        // Graceful fallback for older deployed Code.gs
+        await callAppsScript('update_profile', {
+          publicUpdates: {},
+          privateUpdates: { kycDocuments: deduped },
+        });
+        return;
       }
-      // Graceful fallback for older deployed Code.gs
-      await callAppsScript('update_profile', {
-        publicUpdates: {},
-        privateUpdates: { kycDocuments: deduped },
-      });
-      return;
     }
   }
 
@@ -2588,9 +2782,14 @@ export async function submitVerificationRequest(params: {
   aadhaarBackFileId?: string;
   aadhaarBackUrl?: string;
 }) {
-  if (getAppsScriptUrl()) {
-    await callAppsScript('submit_verification', params);
-    return;
+  if (isLiveAppsScriptSession()) {
+    try {
+      await callAppsScript('submit_verification', params);
+      return;
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
   }
   const db = loadLocalDb();
   const user = db.users.find((u) => u.uid === params.uid);
@@ -2669,27 +2868,31 @@ export async function updateAadhaarKycDraft(params: {
   aadhaarBackUrl?: string;
   businessRegNote?: string;
 }) {
-  if (getAppsScriptUrl()) {
+  if (isLiveAppsScriptSession()) {
     try {
       await callAppsScript('update_aadhaar_kyc', params);
       return;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('Unknown action')) throw err;
-      // Graceful fallback if remote Apps Script hasn't been redeployed yet
-      if (params.idLastFour && params.idLastFour.length >= 4) {
-        await callAppsScript('submit_verification', {
-          idType: 'aadhaar',
-          idLastFour: params.idLastFour,
-          businessRegNote: params.businessRegNote || '',
-          aadhaarMasked: params.aadhaarMasked,
-          aadhaarFrontFileId: params.aadhaarFrontFileId,
-          aadhaarFrontUrl: params.aadhaarFrontUrl,
-          aadhaarBackFileId: params.aadhaarBackFileId,
-          aadhaarBackUrl: params.aadhaarBackUrl,
-        });
+      if (isGoogleAuthBridgePendingError(err)) {
+        warnGoogleAuthBridgePending(err);
+      } else {
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.includes('Unknown action')) throw err;
+        // Graceful fallback if remote Apps Script hasn't been redeployed yet
+        if (params.idLastFour && params.idLastFour.length >= 4) {
+          await callAppsScript('submit_verification', {
+            idType: 'aadhaar',
+            idLastFour: params.idLastFour,
+            businessRegNote: params.businessRegNote || '',
+            aadhaarMasked: params.aadhaarMasked,
+            aadhaarFrontFileId: params.aadhaarFrontFileId,
+            aadhaarFrontUrl: params.aadhaarFrontUrl,
+            aadhaarBackFileId: params.aadhaarBackFileId,
+            aadhaarBackUrl: params.aadhaarBackUrl,
+          });
+        }
+        return;
       }
-      return;
     }
   }
   const db = loadLocalDb();
@@ -2732,13 +2935,17 @@ export async function deleteAadhaarKycData(params: {
   uid: string;
   target: 'front' | 'back' | 'all';
 }) {
-  if (getAppsScriptUrl()) {
+  if (isLiveAppsScriptSession()) {
     try {
       await callAppsScript('delete_aadhaar_kyc', { target: params.target });
       return;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('Unknown action')) throw err;
+      if (isGoogleAuthBridgePendingError(err)) {
+        warnGoogleAuthBridgePending(err);
+      } else {
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.includes('Unknown action')) throw err;
+      }
     }
   }
   const db = loadLocalDb();
@@ -3324,6 +3531,7 @@ export async function confirmHireAndLockEscrow(params: {
   employerId: string;
   needsEscrowLock: boolean;
   jobAcceptanceFeePercent?: number;
+  enableJobFees?: boolean;
 }) {
   const passes = generateUniqueJobPasses({
     jobId: params.job.id,
@@ -3331,13 +3539,21 @@ export async function confirmHireAndLockEscrow(params: {
     workerId: params.workerId,
   });
   const cfg = loadLocalCommerceConfig();
-  const feePct = Math.min(
-    50,
-    Math.max(
-      0,
-      Number(params.jobAcceptanceFeePercent !== undefined ? params.jobAcceptanceFeePercent : cfg.jobAcceptanceFeePercent)
-    )
-  );
+  const chargesEnabled =
+    params.enableJobFees !== undefined ? params.enableJobFees : cfg.enableJobFees !== false;
+  const feePct = chargesEnabled
+    ? Math.min(
+        50,
+        Math.max(
+          0,
+          Number(
+            params.jobAcceptanceFeePercent !== undefined
+              ? params.jobAcceptanceFeePercent
+              : cfg.jobAcceptanceFeePercent
+          )
+        )
+      )
+    : 0;
   if (getAppsScriptUrl()) {
     await callAppsScript('confirm_hire', {
       jobId: params.job.id,
@@ -3347,6 +3563,7 @@ export async function confirmHireAndLockEscrow(params: {
       payoutPin: passes.payoutPin,
       payoutToken: passes.payoutToken,
       jobAcceptanceFeePercent: feePct,
+      enableJobFees: chargesEnabled,
     });
     return;
   }
@@ -3360,10 +3577,10 @@ export async function confirmHireAndLockEscrow(params: {
       `Cannot hire ${params.workerName}: minimum Aadhaar KYC verification is mandatory before a worker can receive any job.`
     );
   }
-  const feeAmount = calculateJobAcceptanceFee(params.job.payAmount, feePct);
+  const feeAmount = chargesEnabled ? calculateJobAcceptanceFee(params.job.payAmount, feePct) : 0;
   const workerMetrics = computeWalletMetrics(params.workerId, db.transactions);
 
-  if (feeAmount > 0 && workerMetrics.availableBalance < feeAmount) {
+  if (chargesEnabled && feeAmount > 0 && workerMetrics.availableBalance < feeAmount) {
     db.notifications.unshift({
       id: generateSafeId('ntf'),
       recipientUid: params.workerId,
@@ -3411,7 +3628,7 @@ export async function confirmHireAndLockEscrow(params: {
 
     job.status = allSlotsFilled ? 'assigned' : 'open';
     job.isPublic = !allSlotsFilled;
-    job.escrowStatus = 'funded';
+    job.escrowStatus = job.escrowStatus === 'funded' ? 'funded' : chargesEnabled ? 'funded' : 'waived';
     job.assignedWorkerId = params.workerId;
     job.assignedWorkerName =
       workersNeeded > 1 && hiredCount > 1
@@ -3427,7 +3644,7 @@ export async function confirmHireAndLockEscrow(params: {
     job.payoutToken = passes.payoutToken;
     job.updatedAt = now;
   }
-  if (params.needsEscrowLock) {
+  if (chargesEnabled && params.needsEscrowLock) {
     db.transactions.push({
       id: generateSafeId('tx'),
       fromUid: params.employerId,
@@ -4175,11 +4392,16 @@ export async function ensureDriveFolderViaScript(folderName: string): Promise<Dr
     throw new Error('Folder name must be at least 2 characters.');
   }
   if (isLiveAppsScriptSession()) {
-    const res = await callAppsScript<{ ok: boolean; folder: DriveFolderInfo }>(
-      'ensure_drive_folder',
-      { folderName: clean }
-    );
-    return res.folder;
+    try {
+      const res = await callAppsScript<{ ok: boolean; folder: DriveFolderInfo }>(
+        'ensure_drive_folder',
+        { folderName: clean }
+      );
+      return res.folder;
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
   }
 
   const db = loadLocalDb();
@@ -4213,15 +4435,21 @@ export async function uploadDriveFileViaScript(params: {
 
   if (isLiveAppsScriptSession()) {
     const base64Data = await blobToBase64(prepared.blob);
-    const res = await callAppsScript<{ ok: boolean; file: DriveStoredFile }>('drive_upload', {
-      fileName: prepared.fileName,
-      mimeType: prepared.mimeType,
-      category: params.category,
-      folderName: params.folderName ? sanitizeFolderNameClient(params.folderName) : undefined,
-      base64Data,
-      setAsAvatar: Boolean(params.setAsAvatar),
-    });
-    return res.file;
+    try {
+      const res = await callAppsScript<{ ok: boolean; file: DriveStoredFile }>('drive_upload', {
+        fileName: prepared.fileName,
+        mimeType: prepared.mimeType,
+        category: params.category,
+        folderName: params.folderName ? sanitizeFolderNameClient(params.folderName) : undefined,
+        base64Data,
+        setAsAvatar: Boolean(params.setAsAvatar),
+      });
+      void syncDriveMediaRecordToFirestore(res.file);
+      return res.file;
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
   }
 
   // Local preview fallback
@@ -4271,6 +4499,7 @@ export async function uploadDriveFileViaScript(params: {
     }
   }
   saveLocalDb(db);
+  void syncDriveMediaRecordToFirestore(created);
   return created;
 }
 
@@ -4281,13 +4510,21 @@ export async function updateDriveFileViaScript(params: {
   folderName?: string;
 }): Promise<DriveStoredFile | null> {
   if (isLiveAppsScriptSession()) {
-    const res = await callAppsScript<{ ok: boolean; file: DriveStoredFile | null }>('drive_update', {
-      fileId: params.fileId,
-      name: params.name,
-      category: params.category,
-      folderName: params.folderName ? sanitizeFolderNameClient(params.folderName) : undefined,
-    });
-    return res.file || null;
+    try {
+      const res = await callAppsScript<{ ok: boolean; file: DriveStoredFile | null }>('drive_update', {
+        fileId: params.fileId,
+        name: params.name,
+        category: params.category,
+        folderName: params.folderName ? sanitizeFolderNameClient(params.folderName) : undefined,
+      });
+      if (res.file) {
+        void syncDriveMediaRecordToFirestore(res.file);
+      }
+      return res.file || null;
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
   }
 
   const db = loadLocalDb();
@@ -4311,13 +4548,50 @@ export async function updateDriveFileViaScript(params: {
     });
   }
   saveLocalDb(db);
+  void syncDriveMediaRecordToFirestore(file);
   return file;
+}
+
+export async function getDriveFileViaScript(
+  fileId: string,
+  includeDataUrl = false
+): Promise<{ file: DriveStoredFile | null; dataUrl?: string }> {
+  const cleanId = String(fileId || '').trim();
+  if (!cleanId) return { file: null };
+  if (isLiveAppsScriptSession()) {
+    try {
+      const res = await callAppsScript<{
+        ok: boolean;
+        file?: DriveStoredFile | null;
+        dataUrl?: string;
+      }>('drive_get', { fileId: cleanId, includeDataUrl });
+      if (res.file) {
+        void syncDriveMediaRecordToFirestore(res.file);
+      }
+      return { file: res.file || null, dataUrl: res.dataUrl };
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
+  }
+  const db = loadLocalDb();
+  const localFile = db.driveFiles.find((f) => f.id === cleanId) || null;
+  return {
+    file: localFile,
+    dataUrl: includeDataUrl ? localFile?.thumbnailLink : undefined,
+  };
 }
 
 export async function deleteDriveFileViaScript(fileId: string): Promise<void> {
   if (isLiveAppsScriptSession()) {
-    await callAppsScript('drive_delete', { fileId });
-    return;
+    try {
+      await callAppsScript('drive_delete', { fileId });
+      void deleteDriveMediaRecordFromFirestore(fileId);
+      return;
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
   }
   const db = loadLocalDb();
   const targetFile = db.driveFiles.find((f) => f.id === fileId);
@@ -4334,12 +4608,18 @@ export async function deleteDriveFileViaScript(fileId: string): Promise<void> {
   }
   db.driveFiles = db.driveFiles.filter((f) => f.id !== fileId);
   saveLocalDb(db);
+  void deleteDriveMediaRecordFromFirestore(fileId);
 }
 
 export async function saveUserBackupViaScript(): Promise<DriveStoredFile> {
   if (isLiveAppsScriptSession()) {
-    const res = await callAppsScript<{ ok: boolean; file: DriveStoredFile }>('save_user_backup', {});
-    return res.file;
+    try {
+      const res = await callAppsScript<{ ok: boolean; file: DriveStoredFile }>('save_user_backup', {});
+      return res.file;
+    } catch (err) {
+      if (!isGoogleAuthBridgePendingError(err)) throw err;
+      warnGoogleAuthBridgePending(err);
+    }
   }
   const db = loadLocalDb();
   const created: DriveStoredFile = {
@@ -5737,6 +6017,22 @@ function persistLocalControllerPin(salt: string, hash: string) {
   }
 }
 
+export async function syncFirebaseBridgeEnvToAppsScript(): Promise<boolean> {
+  if (!getAppsScriptUrl() || !isFirebaseConfigured()) return false;
+  const bridge = getFirebaseBridgeConfig();
+  if (!bridge.projectId || !bridge.apiKey) return false;
+  if (!memoryControllerToken && !getCurrentFirebaseUser()) return false;
+  try {
+    await callAppsScript<{ ok: boolean }>('controller_sync_firebase_env', {
+      projectId: bridge.projectId,
+      apiKey: bridge.apiKey,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function verifyControllerPin(pin: string): Promise<{
   controllerToken: string;
   expiresAt: string;
@@ -5757,6 +6053,7 @@ export async function verifyControllerPin(pin: string): Promise<{
         expiresAt: string;
       }>('controller_verify_pin', { pin: cleanPin });
       setControllerToken(res.controllerToken);
+      void syncFirebaseBridgeEnvToAppsScript();
       return { controllerToken: res.controllerToken, expiresAt: res.expiresAt };
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
@@ -5825,26 +6122,42 @@ export async function changeControllerPin(params: {
 }
 
 export async function listRegisteredAdmins(): Promise<RegisteredAdmin[]> {
+  const mergedMap = new Map<string, RegisteredAdmin>();
+  const addItems = (items: RegisteredAdmin[]) => {
+    for (const item of items) {
+      const em = String(item.email || '').trim().toLowerCase();
+      if (!em) continue;
+      const prev = mergedMap.get(em);
+      if (!prev || (!prev.uid && item.uid) || (item.status && !prev.status)) {
+        mergedMap.set(em, { ...(prev || {}), ...item, email: em });
+      }
+    }
+  };
+
+  const fbAdmins = await listFirestoreCoAdmins().catch(() => []);
+  addItems(fbAdmins);
+
   if (getAppsScriptUrl() && !memoryControllerToken?.startsWith('local_ctrl_')) {
     try {
       const res = await callAppsScript<{
         ok: boolean;
         admins: RegisteredAdmin[];
       }>('controller_admins_list', {});
-      return res.admins || [];
+      addItems(res.admins || []);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (!/unknown action|failed to fetch|network/i.test(msg)) {
-        throw err;
+      if (!/unknown action|failed to fetch|network|FIREBASE_API_KEY|Unlock App Controller/i.test(msg)) {
+        if (mergedMap.size === 0) throw err;
       }
     }
+  } else {
+    const db = loadLocalDb();
+    addItems(db.admins || []);
   }
 
-  const db = loadLocalDb();
-  const list = [...db.admins];
   const bootEmail = BOOTSTRAP_ADMIN_EMAIL.trim().toLowerCase();
-  if (bootEmail && !list.some((a) => a.email.toLowerCase() === bootEmail)) {
-    list.unshift({
+  if (bootEmail && !mergedMap.has(bootEmail)) {
+    mergedMap.set(bootEmail, {
       id: 'adm_bootstrap',
       uid: 'bootstrap_admin',
       displayName: 'Primary Super Admin',
@@ -5859,61 +6172,89 @@ export async function listRegisteredAdmins(): Promise<RegisteredAdmin[]> {
       addedBy: 'system',
     });
   }
-  return list;
+
+  return Array.from(mergedMap.values()).sort((a, b) => {
+    if (Boolean(a.isBootstrap) !== Boolean(b.isBootstrap)) return a.isBootstrap ? -1 : 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
 }
 
 export async function registerAdminAccount(params: {
+  uid?: string;
   displayName: string;
   email: string;
-  phone: string;
-  designation: string;
-  city: string;
-  address: string;
-  notes: string;
-  password: string;
+  phone?: string;
+  designation?: string;
+  city?: string;
+  address?: string;
+  notes?: string;
+  password?: string;
 }): Promise<RegisteredAdmin> {
-  const displayName = clipString(params.displayName.trim(), 80);
-  const email = params.email.trim().toLowerCase();
-  const phone = clipString(params.phone.trim(), 24);
-  const designation = clipString(params.designation.trim() || 'App Administrator', 80);
-  const city = clipString(params.city.trim() || 'Betul, Madhya Pradesh', 80);
-  const address = clipString(params.address.trim(), 240);
-  const notes = clipString(params.notes.trim(), 300);
+  const displayName = clipString((params.displayName || '').trim(), 80);
+  const email = (params.email || '').trim().toLowerCase();
+  const phone = clipString((params.phone || '').trim(), 24);
+  const designation = clipString((params.designation || '').trim() || 'Co-Admin', 80);
+  const city = clipString((params.city || '').trim() || 'Betul, Madhya Pradesh', 80);
+  const address = clipString((params.address || '').trim(), 240);
+  const notes = clipString((params.notes || '').trim(), 300);
+  const password = String(params.password || '');
 
   if (displayName.length < 2) throw new Error('Enter the admin full name.');
   if (!email || !email.includes('@')) throw new Error('Enter a valid email address.');
-  if (phone.length < 6) throw new Error('Enter a valid phone / WhatsApp number.');
+
+  const fbAdmin = await registerCoAdminInFirestore({
+    uid: params.uid,
+    email,
+    displayName,
+    phone,
+    designation,
+    city,
+    address,
+    notes,
+  });
 
   if (getAppsScriptUrl()) {
-    const res = await callAppsScript<{
-      ok: boolean;
-      admin: RegisteredAdmin;
-    }>('controller_admin_register', {
-      displayName,
-      email,
-      phone,
-      designation,
-      city,
-      address,
-      notes,
-      password: params.password,
-    });
-    return res.admin;
+    try {
+      const res = await callAppsScript<{
+        ok: boolean;
+        admin: RegisteredAdmin;
+      }>('controller_admin_register', {
+        ...(params.uid ? { uid: params.uid } : {}),
+        displayName,
+        email,
+        phone,
+        designation,
+        city,
+        address,
+        notes,
+        password,
+      });
+      if (res.admin) return fbAdmin ? { ...res.admin, ...fbAdmin, id: res.admin.id || fbAdmin.id } : res.admin;
+    } catch (err) {
+      if (!fbAdmin) throw err;
+      console.warn('[Admin Register Sheet Mirror] Saved to Firebase; Sheet sync warning:', err);
+    }
+  }
+
+  if (fbAdmin) {
+    const db = loadLocalDb();
+    const existingIdx = db.admins.findIndex((a) => a.email.toLowerCase() === email);
+    if (existingIdx >= 0) db.admins[existingIdx] = fbAdmin;
+    else db.admins.push(fbAdmin);
+    saveLocalDb(db);
+    return fbAdmin;
   }
 
   if (!memoryControllerToken) {
-    throw new Error('Unlock App Controller with PIN first.');
+    throw new Error('Unlock App Controller with PIN or sign in as Prime Admin first.');
   }
   const db = loadLocalDb();
   const now = new Date().toISOString();
   let userRec = db.users.find((u) => u.email.toLowerCase() === email);
   if (!userRec) {
-    if (params.password.length < 6) {
-      throw new Error('Set an initial login password (at least 6 characters).');
-    }
-    const uid = generateSafeId('usr');
+    const uid = params.uid || generateSafeId('usr');
     const salt = generateSafeId('slt');
-    const passwordHash = await sha256ClientHex(`${salt}:${params.password}`);
+    const passwordHash = password.length >= 6 ? await sha256ClientHex(`${salt}:${password}`) : '';
     userRec = {
       uid,
       email,
@@ -5926,7 +6267,7 @@ export async function registerAdminAccount(params: {
         role: 'admin',
         city,
         skills: [],
-        bio: notes || `${designation} — RozgarMap`,
+        bio: notes || `${designation} — Work Workers`,
         avatarUrl: ASSETS.employerAvatar,
         coverTheme: 'indigo',
         socialWhatsApp: phone,
@@ -5963,11 +6304,11 @@ export async function registerAdminAccount(params: {
     userRec.privateUser.isAdmin = true;
     userRec.publicProfile.displayName = displayName;
     userRec.publicProfile.city = city;
-    userRec.privateUser.phone = phone;
+    if (phone) userRec.privateUser.phone = phone;
     userRec.privateUser.fullAddress = address || userRec.privateUser.fullAddress;
-    if (params.password.length >= 6) {
+    if (password.length >= 6) {
       userRec.salt = generateSafeId('slt');
-      userRec.passwordHash = await sha256ClientHex(`${userRec.salt}:${params.password}`);
+      userRec.passwordHash = await sha256ClientHex(`${userRec.salt}:${password}`);
     }
   }
 
@@ -5996,18 +6337,50 @@ export async function registerAdminAccount(params: {
 
 export async function updateRegisteredAdminStatus(
   id: string,
-  status: AdminStatus
+  status: AdminStatus,
+  hints?: { uid?: string; email?: string }
 ): Promise<RegisteredAdmin | null> {
-  if (getAppsScriptUrl()) {
-    const res = await callAppsScript<{
-      ok: boolean;
-      admin: RegisteredAdmin | null;
-    }>('controller_admin_update_status', { id, status });
-    return res.admin || null;
+  const fbUpdated = hints?.email
+    ? await updateCoAdminStatusInFirestore({
+        id,
+        uid: hints.uid,
+        email: hints.email,
+        status,
+      })
+    : false;
+
+  if (getAppsScriptUrl() && !id.startsWith('em_')) {
+    try {
+      const res = await callAppsScript<{
+        ok: boolean;
+        admin: RegisteredAdmin | null;
+      }>('controller_admin_update_status', { id, status, ...(hints?.email ? { email: hints.email } : {}) });
+      if (res.admin) return res.admin;
+    } catch (err) {
+      if (!fbUpdated) throw err;
+    }
+  }
+
+  if (fbUpdated) {
+    return {
+      id,
+      uid: hints?.uid || '',
+      displayName: hints?.email?.split('@')[0] || 'Co-Admin',
+      email: hints?.email || '',
+      phone: '',
+      designation: 'Co-Admin',
+      city: '',
+      address: '',
+      notes: '',
+      status,
+      isBootstrap: false,
+      addedBy: 'prime_admin',
+      updatedAt: new Date().toISOString(),
+    };
   }
 
   if (!memoryControllerToken) {
-    throw new Error('Unlock App Controller with PIN first.');
+    throw new Error('Unlock App Controller with PIN or sign in as Prime Admin first.');
   }
   const db = loadLocalDb();
   const target = db.admins.find((a) => a.id === id);
@@ -6451,11 +6824,18 @@ export async function saveControllerCommerceConfig(
     COMMERCE_REFERRAL_L2_PCT: String(clean.referralL2Percent),
     COMMERCE_REFERRAL_L3_PCT: String(clean.referralL3Percent),
     COMMERCE_REFERRED_BONUS_PCT: String(clean.referredUserBonusPercent),
+    COMMERCE_ENABLE_JOB_FEES: clean.enableJobFees !== false ? 'true' : 'false',
     COMMERCE_JOB_FEE_PCT: String(clean.jobAcceptanceFeePercent),
     COMMERCE_COUPON_JSON: JSON.stringify(clean.controllerCoupon),
     COMMERCE_PLANS_JSON: JSON.stringify(clean.subscriptionPlans),
     COMMERCE_SUBSCRIPTION_CONTROL_JSON: JSON.stringify(clean.subscriptionControl),
   };
+
+  let firebaseSaved = false;
+  if (isFirebaseConfigured()) {
+    const fbRes = await saveCommerceConfigToFirestore(clean).catch(() => ({ ok: false }));
+    firebaseSaved = Boolean(fbRes.ok);
+  }
 
   if (getAppsScriptUrl()) {
     try {
@@ -6470,10 +6850,9 @@ export async function saveControllerCommerceConfig(
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (!/Unknown action/i.test(msg)) {
+      if (!/Unknown action/i.test(msg) && !firebaseSaved) {
         throw err;
       }
-      // Graceful fallback for older Code.gs
     }
   }
 
@@ -6535,15 +6914,12 @@ export async function submitPaymentVerificationRequest(params: {
   if (cleanUtr.length < 6) {
     throw new Error('Please enter a valid UPI UTR / Transaction Reference ID (at least 6 characters).');
   }
-  if (!params.receiptImageUrl) {
-    throw new Error('Please upload your UPI payment receipt screenshot.');
-  }
   if (params.finalAmount < 1) {
     throw new Error('Payable amount must be at least ₹1.');
   }
 
   let resolvedReceiptUrl = String(params.receiptImageUrl || '').trim();
-  if (getAppsScriptUrl() && resolvedReceiptUrl.startsWith('data:image/')) {
+  if (isLiveAppsScriptSession() && resolvedReceiptUrl.startsWith('data:image/')) {
     try {
       const receiptFile = dataUrlToJpegFile(
         resolvedReceiptUrl,
@@ -6587,7 +6963,7 @@ export async function submitPaymentVerificationRequest(params: {
     createdAt: now,
   };
 
-  if (getAppsScriptUrl()) {
+  if (isLiveAppsScriptSession()) {
     try {
       const res = await callAppsScript<{ ok: boolean; request?: PaymentVerificationRequest }>(
         'submit_payment_request',
@@ -6595,11 +6971,15 @@ export async function submitPaymentVerificationRequest(params: {
       );
       return res.request || reqRecord;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!/Unknown action/i.test(msg)) {
-        throw err;
+      if (isGoogleAuthBridgePendingError(err)) {
+        warnGoogleAuthBridgePending(err);
+      } else {
+        const msg = err instanceof Error ? err.message : '';
+        if (!/Unknown action/i.test(msg)) {
+          throw err;
+        }
+        // Fallback to local queue so verification still works immediately before Code.gs redeployment
       }
-      // Fallback to local queue so verification still works immediately before Code.gs redeployment
     }
   }
 
@@ -6632,7 +7012,7 @@ export async function submitPaymentVerificationRequest(params: {
       params.purpose === 'subscription'
         ? `Subscription payment submitted (${params.planName || 'Pro'})`
         : `Wallet top-up request submitted (₹${reqRecord.finalAmount})`,
-    message: `UTR ${cleanUtr} received. Admin will verify your UPI receipt and credit your account shortly.`,
+    message: `UTR ${cleanUtr} received. Admin will verify your payment${resolvedReceiptUrl ? ' & receipt' : ''} and credit your account shortly.`,
     read: false,
     targetView: params.purpose === 'subscription' ? 'subscriptions' : 'wallet',
     createdAt: now,
@@ -6726,6 +7106,7 @@ export async function adminReviewPaymentRequest(params: {
   payoutReference?: string;
   reviewerEmail?: string;
   commerceConfig?: PlatformCommerceConfig;
+  fallbackRequest?: PaymentVerificationRequest;
 }): Promise<{
   request: PaymentVerificationRequest;
   commissionCreated?: ReferralCommissionRecord | null;
@@ -6751,6 +7132,7 @@ export async function adminReviewPaymentRequest(params: {
         referralL2Percent: cfg.referralL2Percent,
         referralL3Percent: cfg.referralL3Percent,
         referredUserBonusPercent: cfg.referredUserBonusPercent,
+        fallbackRequest: params.fallbackRequest,
       });
       const list = Array.isArray(res.commissionsCreated)
         ? res.commissionsCreated
@@ -7956,6 +8338,466 @@ export async function adminMigrateSheetRoles(): Promise<SheetRoleMigrationResult
     mode: 'local',
   };
 }
+
+export interface BulkSyncUserInput {
+  uid: string;
+  email: string;
+  displayName?: string;
+  role?: UserRole;
+  networkIdentity?: NetworkIdentity;
+  phone?: string;
+  city?: string;
+  fullAddress?: string;
+  upiId?: string;
+  idType?: IdDocType;
+  idLastFour?: string;
+  aadhaarMasked?: string;
+  aadhaarFrontFileId?: string;
+  aadhaarFrontUrl?: string;
+  aadhaarBackFileId?: string;
+  aadhaarBackUrl?: string;
+  kycDocuments?: KycDocumentItem[];
+  businessRegNote?: string;
+  verificationNote?: string;
+  verificationStatus?: string;
+  accountStatus?: string;
+  avatarUrl?: string;
+  pinHash?: string;
+  pinSalt?: string;
+  hasPin?: boolean;
+  pinSetAt?: string;
+}
+
+export async function bulkSyncUsersToDriveAndSheet(
+  users: BulkSyncUserInput[]
+): Promise<{
+  syncedCount: number;
+  createdCount: number;
+  updatedCount: number;
+  folderCount: number;
+  mode: 'apps_script' | 'local';
+}> {
+  const validUsers = users.filter((u) => u && u.uid && u.email);
+  if (validUsers.length === 0) {
+    return { syncedCount: 0, createdCount: 0, updatedCount: 0, folderCount: 0, mode: 'local' };
+  }
+
+  if (isLiveAppsScriptSession()) {
+    try {
+      const res = await callAppsScript<{
+        ok: boolean;
+        syncedCount?: number;
+        createdCount?: number;
+        updatedCount?: number;
+        folderCount?: number;
+      }>('admin_bulk_sync_users', {
+        users: validUsers.slice(0, 200),
+        createDriveFolders: true,
+      });
+      return {
+        syncedCount: res.syncedCount ?? validUsers.length,
+        createdCount: res.createdCount ?? 0,
+        updatedCount: res.updatedCount ?? validUsers.length,
+        folderCount: res.folderCount ?? 0,
+        mode: 'apps_script',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!isGoogleAuthBridgePendingError(err) && !/Unknown action/i.test(msg)) {
+        throw err;
+      }
+      warnGoogleAuthBridgePending(err);
+    }
+  }
+
+  // Local fallback upsert
+  const db = loadLocalDb();
+  const now = new Date().toISOString();
+  let createdCount = 0;
+  let updatedCount = 0;
+  for (const u of validUsers) {
+    const existing = db.users.find((x) => x.uid === u.uid || x.email.toLowerCase() === u.email.toLowerCase());
+    if (existing) {
+      existing.privateUser = {
+        ...existing.privateUser,
+        phone: u.phone || existing.privateUser.phone,
+        fullAddress: u.fullAddress || existing.privateUser.fullAddress,
+        upiId: u.upiId || existing.privateUser.upiId,
+        idType: u.idType || existing.privateUser.idType,
+        idLastFour: u.idLastFour || existing.privateUser.idLastFour,
+        aadhaarMasked: u.aadhaarMasked || existing.privateUser.aadhaarMasked,
+        aadhaarFrontFileId: u.aadhaarFrontFileId || existing.privateUser.aadhaarFrontFileId,
+        aadhaarFrontUrl: u.aadhaarFrontUrl || existing.privateUser.aadhaarFrontUrl,
+        aadhaarBackFileId: u.aadhaarBackFileId || existing.privateUser.aadhaarBackFileId,
+        aadhaarBackUrl: u.aadhaarBackUrl || existing.privateUser.aadhaarBackUrl,
+        kycDocuments: u.kycDocuments || existing.privateUser.kycDocuments,
+        verificationStatus: (u.verificationStatus as PrivateUser['verificationStatus']) || existing.privateUser.verificationStatus,
+        hasPin: u.hasPin ?? existing.privateUser.hasPin,
+        pinHash: u.pinHash || existing.privateUser.pinHash,
+        pinSalt: u.pinSalt || existing.privateUser.pinSalt,
+        pinSetAt: u.pinSetAt || existing.privateUser.pinSetAt,
+        updatedAt: now,
+      };
+      existing.publicProfile = {
+        ...existing.publicProfile,
+        displayName: u.displayName || existing.publicProfile.displayName,
+        city: u.city || existing.publicProfile.city,
+        verificationStatus: (u.verificationStatus as PublicProfile['verificationStatus']) || existing.publicProfile.verificationStatus,
+        updatedAt: now,
+      };
+      updatedCount++;
+    } else {
+      const displayName = u.displayName || u.email.split('@')[0] || 'Member';
+      const role: UserRole = isBootstrapAdminEmail(u.email) || u.role === 'admin' ? 'admin' : 'user';
+      db.users.push({
+        uid: u.uid,
+        email: u.email.toLowerCase(),
+        salt: generateSafeId('salt'),
+        passwordHash: '',
+        publicProfile: {
+          uid: u.uid,
+          displayName,
+          email: u.email.toLowerCase(),
+          role,
+          networkIdentity: u.networkIdentity || 'worker',
+          city: u.city || '',
+          skills: [],
+          avatarUrl: u.avatarUrl || '',
+          availableForWork: true,
+          verificationStatus: (u.verificationStatus as PublicProfile['verificationStatus']) || 'unverified',
+          accountStatus: u.accountStatus === 'suspended' ? 'suspended' : 'active',
+          isPublic: true,
+          ratingAvg: 0,
+          ratingCount: 0,
+          completedJobs: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+        privateUser: {
+          uid: u.uid,
+          email: u.email.toLowerCase(),
+          role,
+          networkIdentity: u.networkIdentity || 'worker',
+          phone: u.phone || '',
+          fullAddress: u.fullAddress || '',
+          upiId: u.upiId || '',
+          idType: u.idType || 'none',
+          idLastFour: u.idLastFour || '',
+          aadhaarMasked: u.aadhaarMasked,
+          aadhaarFrontFileId: u.aadhaarFrontFileId,
+          aadhaarFrontUrl: u.aadhaarFrontUrl,
+          aadhaarBackFileId: u.aadhaarBackFileId,
+          aadhaarBackUrl: u.aadhaarBackUrl,
+          kycDocuments: u.kycDocuments,
+          businessRegNote: u.businessRegNote,
+          verificationNote: u.verificationNote,
+          verificationStatus: (u.verificationStatus as PrivateUser['verificationStatus']) || 'unverified',
+          accountStatus: u.accountStatus === 'suspended' ? 'suspended' : 'active',
+          hasPin: u.hasPin,
+          pinHash: u.pinHash,
+          pinSalt: u.pinSalt,
+          pinSetAt: u.pinSetAt,
+          language: 'en',
+          pushEnabled: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      createdCount++;
+    }
+  }
+  saveLocalDb(db);
+  return {
+    syncedCount: validUsers.length,
+    createdCount,
+    updatedCount,
+    folderCount: 0,
+    mode: 'local',
+  };
+}
+
+export async function fetchAdminStorageBreakdown(params: {
+  publicUsers: PublicProfile[];
+  privateUsers?: PrivateUser[];
+  jobs: Job[];
+  applications: Application[];
+  transactions: Transaction[];
+  paymentRequests: PaymentVerificationRequest[];
+  reviews: Review[];
+  notifications: AppNotification[];
+  driveFiles: DriveStoredFile[];
+  protectedEmails?: string[];
+  protectedUids?: string[];
+}): Promise<StorageBreakdownReport> {
+  const [firestoreCollectionBytes, remoteSheetStats] = await Promise.all([
+    isFirebaseConfigured()
+      ? fetchFirestoreStorageStats().catch(() => undefined)
+      : Promise.resolve(undefined),
+    isLiveAppsScriptSession()
+      ? callAppsScript<{
+          ok: boolean;
+          sheets?: { totalRows: number; estimatedBytes: number; sheetCounts?: Record<string, number> };
+          drive?: {
+            filesCount: number;
+            photosCount: number;
+            docsCount: number;
+            totalBytes: number;
+            photosBytes: number;
+            docsBytes: number;
+          };
+        }>('admin_storage_breakdown', {}).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const effectiveDriveFiles: DriveStoredFile[] =
+    remoteSheetStats?.drive && remoteSheetStats.drive.filesCount > 0 && params.driveFiles.length === 0
+      ? [
+          {
+            id: 'remote_drive_photos_agg',
+            ownerUid: 'platform',
+            category: 'shop_photo',
+            name: `${remoteSheetStats.drive.photosCount} Drive Photos`,
+            mimeType: 'image/jpeg',
+            size: String(remoteSheetStats.drive.photosBytes || 0),
+            createdTime: new Date().toISOString(),
+          },
+          ...(remoteSheetStats.drive.docsCount > 0
+            ? [
+                {
+                  id: 'remote_drive_docs_agg',
+                  ownerUid: 'platform',
+                  category: 'other' as DriveFileCategory,
+                  name: `${remoteSheetStats.drive.docsCount} Drive Documents`,
+                  mimeType: 'application/pdf',
+                  size: String(remoteSheetStats.drive.docsBytes || 0),
+                  createdTime: new Date().toISOString(),
+                },
+              ]
+            : []),
+        ]
+      : params.driveFiles;
+
+  const report = buildStorageBreakdownReport({
+    publicUsers: params.publicUsers,
+    privateUsers: params.privateUsers,
+    jobs: params.jobs,
+    applications: params.applications,
+    transactions: params.transactions,
+    paymentRequests: params.paymentRequests,
+    reviews: params.reviews,
+    notifications: params.notifications,
+    driveFiles: effectiveDriveFiles,
+    firestoreCollectionBytes,
+    sheetsRemoteStats: remoteSheetStats?.sheets || null,
+    protectedEmails: params.protectedEmails,
+    protectedUids: params.protectedUids,
+  });
+
+  // Override Drive bucket with exact recursive Drive stats when available
+  if (remoteSheetStats?.drive && remoteSheetStats.drive.totalBytes > 0) {
+    report.drive = {
+      label: 'Google Drive (Media & KYC)',
+      recordsCount: remoteSheetStats.drive.filesCount,
+      mediaCount: remoteSheetStats.drive.photosCount,
+      textBytes: remoteSheetStats.drive.docsBytes,
+      mediaBytes: remoteSheetStats.drive.photosBytes,
+      totalBytes: remoteSheetStats.drive.totalBytes,
+      details: {
+        photosCount: remoteSheetStats.drive.photosCount,
+        documentsCount: remoteSheetStats.drive.docsCount,
+        photosBytes: remoteSheetStats.drive.photosBytes,
+        documentsBytes: remoteSheetStats.drive.docsBytes,
+      },
+    };
+    report.combinedBytes =
+      report.firebase.totalBytes + report.sheets.totalBytes + report.drive.totalBytes;
+  }
+
+  return report;
+}
+
+export async function runAdminOneYearInactiveCleanup(params: {
+  publicUsers: PublicProfile[];
+  privateUsers?: PrivateUser[];
+  protectedEmails?: string[];
+  protectedUids?: string[];
+  cutoffDays?: number;
+}): Promise<InactiveCleanupResult> {
+  const merged = (
+    params.privateUsers && params.privateUsers.length > 0
+      ? params.privateUsers.map((priv) => {
+          const pub = params.publicUsers.find((p) => p.uid === priv.uid);
+          return { ...(pub || {}), ...priv };
+        })
+      : params.publicUsers
+  ) as Array<PublicProfile & Partial<PrivateUser>>;
+
+  const inactive = findOneYearInactiveUsers(
+    merged,
+    Date.now(),
+    params.protectedEmails,
+    params.protectedUids
+  );
+  const inactiveUids = inactive.map((u) => u.uid);
+  const skippedAdminsCount = merged.filter((u) =>
+    isAdminProtectedAccount(u, params.protectedEmails, params.protectedUids)
+  ).length;
+  const cutoffIso = new Date(
+    Date.now() - (params.cutoffDays || 365) * 24 * 60 * 60 * 1000
+  ).toISOString();
+
+  const errors: string[] = [];
+  let deletedDriveFilesCount = 0;
+  let sheetOk = false;
+  let fbOk = false;
+
+  if (isFirebaseConfigured() && inactiveUids.length > 0) {
+    const fbRes = await cleanupOneYearInactiveUsersInFirestore(
+      inactiveUids,
+      params.protectedUids,
+      params.protectedEmails
+    ).catch((err) => ({
+      deletedUsers: 0,
+      deletedRelatedDocs: 0,
+      errors: [err instanceof Error ? err.message : String(err)],
+    }));
+    fbOk = fbRes.deletedUsers > 0 || inactiveUids.length === 0;
+    errors.push(...fbRes.errors);
+  }
+
+  if (isLiveAppsScriptSession()) {
+    try {
+      const sheetRes = await callAppsScript<{
+        ok: boolean;
+        deletedUsersCount?: number;
+        deletedDriveFilesCount?: number;
+      }>('admin_cleanup_inactive_users', {
+        inactiveUids,
+        cutoffDays: params.cutoffDays || 365,
+      });
+      sheetOk = Boolean(sheetRes.ok);
+      deletedDriveFilesCount = Number(sheetRes.deletedDriveFilesCount || 0);
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // Also purge from local fallback DB
+  if (inactiveUids.length > 0) {
+    for (const uid of inactiveUids) {
+      purgeUserFromLocalDb(uid);
+    }
+  }
+
+  return {
+    success: errors.length === 0,
+    cutoffIso,
+    deletedUsersCount: inactiveUids.length,
+    deletedUserUids: inactiveUids,
+    deletedDriveFilesCount,
+    freedEstimatedBytes: inactive.length * 4096 + deletedDriveFilesCount * 180 * 1024,
+    skippedAdminsCount,
+    sources: {
+      firebase: fbOk,
+      sheets: sheetOk,
+      drive: deletedDriveFilesCount > 0 || sheetOk,
+    },
+    errors,
+  };
+}
+
+export async function runAdminHyperReset(params: {
+  adminEmails: string[];
+  protectedAdminUids: string[];
+}): Promise<HyperResetResult> {
+  const errors: string[] = [];
+  let firebaseDocs = 0;
+  let rtdbCleared = false;
+  let sheetRows = 0;
+  let driveFiles = 0;
+
+  // 1. Wipe Firestore non-admin data + RTDB live events
+  if (isFirebaseConfigured()) {
+    const fbRes = await hyperResetFirestoreAndRtdb(
+      params.adminEmails,
+      params.protectedAdminUids
+    ).catch((err) => ({
+      deletedDocs: 0,
+      rtdbCleared: false,
+      errors: [err instanceof Error ? err.message : String(err)],
+    }));
+    firebaseDocs = fbRes.deletedDocs;
+    rtdbCleared = fbRes.rtdbCleared;
+    errors.push(...fbRes.errors);
+  }
+
+  // 2. Wipe Google Sheets & Google Drive test data (keeping App_Config, Admins, Developer_Apps, & Admin rows)
+  if (isLiveAppsScriptSession()) {
+    try {
+      const sheetRes = await callAppsScript<{
+        ok: boolean;
+        deletedSheetRows?: number;
+        deletedDriveFiles?: number;
+      }>('admin_hyper_reset', {
+        adminEmails: params.adminEmails,
+      });
+      sheetRows = Number(sheetRes.deletedSheetRows || 0);
+      driveFiles = Number(sheetRes.deletedDriveFiles || 0);
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // 3. Wipe local DB fallback EXCEPT Admin users, admins registry, and appConfig (API keys & fee/style settings)
+  try {
+    const localDb = loadLocalDb();
+    const adminEmailsSet = new Set(
+      [BOOTSTRAP_ADMIN_EMAIL, ...params.adminEmails]
+        .map((e) => String(e || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const adminUidsSet = new Set(params.protectedAdminUids.filter(Boolean));
+    localDb.users = localDb.users.filter(
+      (u) =>
+        adminUidsSet.has(u.uid) ||
+        adminEmailsSet.has(String(u.email || '').trim().toLowerCase()) ||
+        u.publicProfile?.role === 'admin'
+    );
+    localDb.jobs = [];
+    localDb.applications = [];
+    localDb.transactions = [];
+    localDb.reviews = [];
+    localDb.notifications = [];
+    localDb.connections = [];
+    localDb.driveFiles = [];
+    localDb.paymentRequests = [];
+    localDb.referralCommissions = [];
+    // Preserve localDb.admins and localDb.appConfig intact!
+    saveLocalDb(localDb);
+  } catch {
+    // Non-fatal
+  }
+
+  return {
+    success: errors.length === 0,
+    executedAt: new Date().toISOString(),
+    deletedCounts: {
+      firebaseDocs,
+      rtdbCleared,
+      sheetRows,
+      driveFiles,
+    },
+    preserved: {
+      adminEmails: params.adminEmails,
+      adminUids: params.protectedAdminUids,
+      keptAppSettings: true,
+      keptApiConfig: true,
+    },
+    errors,
+  };
+}
+
+
 
 
 

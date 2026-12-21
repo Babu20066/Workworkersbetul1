@@ -32,13 +32,30 @@ service cloud.firestore {
     }
 
     function isPrimeAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'partebhupendra8989@gmail.com';
+      return isVerifiedUser() &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'partebhupendra8989@gmail.com';
+    }
+
+    function adminEmailKey() {
+      return 'em_' + request.auth.token.email.lower().replace('[^a-z0-9]', '_');
     }
 
     function isAdmin() {
       return isPrimeAdmin() || (
-        isVerifiedUser() &&
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        isVerifiedUser() && (
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'active'
+          ) ||
+          (
+            ('email' in request.auth.token) &&
+            request.auth.token.email is string &&
+            exists(/databases/$(database)/documents/admin_emails/$(adminEmailKey())) &&
+            get(/databases/$(database)/documents/admin_emails/$(adminEmailKey())).data.status == 'active'
+          )
+        )
       );
     }
 
@@ -46,8 +63,16 @@ service cloud.firestore {
     function isValidUserPrivate(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'role', 'networkIdentity', 'verificationStatus', 'accountStatus']) &&
         data.keys().hasOnly([
-          'uid', 'email', 'role', 'networkIdentity', 'phone', 'fullAddress',
-          'referredByCode', 'verificationStatus', 'accountStatus', 'lastLoginAt', 'updatedAt'
+          'uid', 'email', 'role', 'networkIdentity', 'phone', 'fullAddress', 'upiId',
+          'referredByCode', 'referredByUid',
+          'idType', 'idLastFour', 'aadhaarMasked', 'aadhaarFrontFileId', 'aadhaarFrontUrl',
+          'aadhaarBackFileId', 'aadhaarBackUrl', 'aadhaarLocked', 'kycDocuments',
+          'businessRegNote', 'verificationNote', 'verificationStatus', 'accountStatus',
+          'pinHash', 'pinSalt', 'hasPin', 'pinSetAt', 'walletBalance', 'qualifications',
+          'themeMode', 'accentTheme', 'layoutDensity', 'dpiScale', 'textStyle', 'cardStyle',
+          'bottomNavStyle', 'headerStyle', 'sidebarStyle', 'reducedMotion', 'tactileFeedback',
+          'defaultStartTab', 'defaultMapView', 'language', 'pushEnabled',
+          'lastLoginAt', 'lastWorkAt', 'createdAt', 'updatedAt'
         ]) &&
         data.uid == userId &&
         data.email is string && data.email.size() <= 160 &&
@@ -57,7 +82,25 @@ service cloud.firestore {
         data.accountStatus in ['active', 'suspended'] &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
         (!('fullAddress' in data) || (data.fullAddress is string && data.fullAddress.size() <= 300)) &&
-        (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 32));
+        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
+        (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 32)) &&
+        (!('referredByUid' in data) || (data.referredByUid is string && data.referredByUid.size() <= 128)) &&
+        (!('idType' in data) || data.idType in ['none', 'aadhaar', 'pan', 'voter_id', 'driving_license', 'passport', 'gst', 'trade_license', 'udyam', 'bank_passbook', 'other']) &&
+        (!('idLastFour' in data) || (data.idLastFour is string && data.idLastFour.size() <= 16)) &&
+        (!('aadhaarMasked' in data) || (data.aadhaarMasked is string && data.aadhaarMasked.size() <= 32)) &&
+        (!('aadhaarFrontFileId' in data) || (data.aadhaarFrontFileId is string && data.aadhaarFrontFileId.size() <= 160)) &&
+        (!('aadhaarFrontUrl' in data) || (data.aadhaarFrontUrl is string && data.aadhaarFrontUrl.size() <= 90000)) &&
+        (!('aadhaarBackFileId' in data) || (data.aadhaarBackFileId is string && data.aadhaarBackFileId.size() <= 160)) &&
+        (!('aadhaarBackUrl' in data) || (data.aadhaarBackUrl is string && data.aadhaarBackUrl.size() <= 90000)) &&
+        (!('aadhaarLocked' in data) || data.aadhaarLocked is bool) &&
+        (!('kycDocuments' in data) || (data.kycDocuments is list && data.kycDocuments.size() <= 10)) &&
+        (!('businessRegNote' in data) || (data.businessRegNote is string && data.businessRegNote.size() <= 300)) &&
+        (!('verificationNote' in data) || (data.verificationNote is string && data.verificationNote.size() <= 300)) &&
+        (!('pinHash' in data) || (data.pinHash is string && data.pinHash.size() <= 128)) &&
+        (!('pinSalt' in data) || (data.pinSalt is string && data.pinSalt.size() <= 64)) &&
+        (!('hasPin' in data) || data.hasPin is bool) &&
+        (!('walletBalance' in data) || data.walletBalance is number) &&
+        (!('qualifications' in data) || (data.qualifications is list && data.qualifications.size() <= 25));
     }
 
     function isOwnPublicEmail(data) {
@@ -76,7 +119,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'displayName', 'email', 'businessName', 'role', 'networkIdentity', 'city',
           'skills', 'avatarUrl', 'availableForWork', 'verificationStatus',
-          'accountStatus', 'isPublic', 'ratingAvg', 'ratingCount', 'completedJobs', 'updatedAt'
+          'accountStatus', 'isPublic', 'ratingAvg', 'ratingCount', 'completedJobs',
+          'lastLoginAt', 'lastWorkAt', 'updatedAt'
         ]) &&
         data.uid == userId &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
@@ -140,6 +184,56 @@ service cloud.firestore {
         (!('expiresAt' in data) || data.expiresAt is number || data.expiresAt is timestamp);
     }
 
+    function isValidDeliveryPopup(data, popupId) {
+      return data.keys().hasAll([
+          'id', 'recipientUid', 'senderUid', 'category', 'tone',
+          'title', 'description', 'details', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'recipientUid', 'senderUid', 'senderName', 'category', 'tone',
+          'title', 'description', 'details', 'amount', 'targetView', 'targetSection',
+          'createdAt'
+        ]) &&
+        data.id == popupId &&
+        data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+        data.senderUid == request.auth.uid &&
+        (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 80)) &&
+        data.category in [
+          'kyc_approved', 'kyc_rejected', 'topup_approved', 'topup_rejected',
+          'withdrawal_paid', 'withdrawal_rejected', 'subscription_approved',
+          'subscription_rejected', 'referral_used', 'referral_bonus', 'wallet_adjusted'
+        ] &&
+        data.tone in ['confirm', 'success', 'info', 'destructive'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 500 &&
+        data.details is list && data.details.size() <= 8 &&
+        (!('amount' in data) || (data.amount is number && data.amount >= 0)) &&
+        (!('targetView' in data) || (data.targetView is string && data.targetView.size() <= 64)) &&
+        (!('targetSection' in data) || (data.targetSection is string && data.targetSection.size() <= 64));
+    }
+
+    function isValidMail(data, mailId) {
+      return data.keys().hasAll(['id', 'to', 'recipientUid', 'senderUid', 'eventType', 'message', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'to', 'recipientUid', 'senderUid', 'eventType', 'eventKey', 'message', 'createdAt'
+        ]) &&
+        data.id == mailId &&
+        data.to is string && data.to.size() >= 5 && data.to.size() <= 160 &&
+        data.to.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$') &&
+        data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+        data.senderUid == request.auth.uid &&
+        data.eventType in [
+          'job_application_received', 'job_application_approved', 'wallet_transaction'
+        ] &&
+        (!('eventKey' in data) || (data.eventKey is string && data.eventKey.size() <= 120)) &&
+        data.message is map &&
+        data.message.keys().hasAll(['subject', 'text', 'html']) &&
+        data.message.keys().hasOnly(['subject', 'text', 'html']) &&
+        data.message.subject is string && data.message.subject.size() >= 1 && data.message.subject.size() <= 180 &&
+        data.message.text is string && data.message.text.size() >= 1 && data.message.text.size() <= 6000 &&
+        data.message.html is string && data.message.html.size() >= 1 && data.message.html.size() <= 24000;
+    }
+
     function isValidPushSubscription(data, userId) {
       return data.keys().hasAll(['uid', 'enabled', 'permission']) &&
         data.keys().hasOnly([
@@ -195,6 +289,9 @@ service cloud.firestore {
           'skills', 'requiredQualifications', 'qualificationNote',
           'contactVisibility', 'employerContactPhone', 'workPhotos',
           'status', 'escrowStatus', 'assignedWorkerId', 'assignedWorkerName',
+          'checkInPin', 'checkInToken', 'payoutPin', 'payoutToken',
+          'checkedInAt', 'payoutVerifiedAt', 'completedAt',
+          'finalAdjustmentAmount', 'finalAdjustmentNote', 'finalTotalPaid', 'completedReceiptId',
           'isPublic', 'createdAt', 'updatedAt'
         ]) &&
         data.id == jobId &&
@@ -212,6 +309,20 @@ service cloud.firestore {
         (!('lng' in data) || data.lng is number) &&
         (!('skills' in data) || (data.skills is list && data.skills.size() <= 20)) &&
         (!('workPhotos' in data) || (data.workPhotos is list && data.workPhotos.size() <= 12)) &&
+        (!('escrowStatus' in data) || (data.escrowStatus is string && data.escrowStatus.size() <= 40)) &&
+        (!('assignedWorkerId' in data) || (data.assignedWorkerId is string && data.assignedWorkerId.size() <= 128)) &&
+        (!('assignedWorkerName' in data) || (data.assignedWorkerName is string && data.assignedWorkerName.size() <= 120)) &&
+        (!('checkInPin' in data) || (data.checkInPin is string && data.checkInPin.size() <= 12)) &&
+        (!('checkInToken' in data) || (data.checkInToken is string && data.checkInToken.size() <= 120)) &&
+        (!('payoutPin' in data) || (data.payoutPin is string && data.payoutPin.size() <= 12)) &&
+        (!('payoutToken' in data) || (data.payoutToken is string && data.payoutToken.size() <= 120)) &&
+        (!('checkedInAt' in data) || data.checkedInAt is string || data.checkedInAt is number || data.checkedInAt is timestamp) &&
+        (!('payoutVerifiedAt' in data) || data.payoutVerifiedAt is string || data.payoutVerifiedAt is number || data.payoutVerifiedAt is timestamp) &&
+        (!('completedAt' in data) || data.completedAt is string || data.completedAt is number || data.completedAt is timestamp) &&
+        (!('finalAdjustmentAmount' in data) || data.finalAdjustmentAmount is number) &&
+        (!('finalAdjustmentNote' in data) || (data.finalAdjustmentNote is string && data.finalAdjustmentNote.size() <= 240)) &&
+        (!('finalTotalPaid' in data) || data.finalTotalPaid is number) &&
+        (!('completedReceiptId' in data) || (data.completedReceiptId is string && data.completedReceiptId.size() <= 40)) &&
         data.status is string && data.status.size() <= 40 &&
         data.isPublic is bool;
     }
@@ -278,6 +389,111 @@ service cloud.firestore {
         (!('note' in data) || (data.note is string && data.note.size() <= 400));
     }
 
+    function isValidPaymentRequest(data, reqId) {
+      return data.keys().hasAll(['id', 'uid', 'purpose', 'finalAmount', 'utrNumber', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'uid', 'userName', 'userEmail', 'purpose', 'planId', 'planName',
+          'durationDays', 'originalAmount', 'discountAmount', 'finalAmount',
+          'couponCodeUsed', 'referralCodeUsed', 'adminUpiId', 'userUpiId', 'utrNumber',
+          'receiptImageUrl', 'status', 'adminNote', 'createdAt', 'reviewedAt'
+        ]) &&
+        data.id == reqId &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        (!('userName' in data) || (data.userName is string && data.userName.size() <= 100)) &&
+        (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 160)) &&
+        data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 40 &&
+        data.finalAmount is number && data.finalAmount > 0 && data.finalAmount <= 500000 &&
+        data.utrNumber is string && data.utrNumber.size() >= 4 && data.utrNumber.size() <= 80 &&
+        (!('adminUpiId' in data) || (data.adminUpiId is string && data.adminUpiId.size() <= 120)) &&
+        (!('userUpiId' in data) || (data.userUpiId is string && data.userUpiId.size() <= 120)) &&
+        (!('receiptImageUrl' in data) || (data.receiptImageUrl is string && data.receiptImageUrl.size() <= 90000)) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 300));
+    }
+
+    function isValidDriveMedia(data, fileId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'category', 'name', 'isPublic']) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'category', 'name', 'mimeType', 'size',
+          'folderId', 'folderName', 'webViewLink', 'thumbnailLink',
+          'isPublic', 'createdTime', 'updatedAt'
+        ]) &&
+        data.id == fileId &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 48 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 80)) &&
+        (!('size' in data) || (data.size is string && data.size.size() <= 32)) &&
+        (!('folderId' in data) || (data.folderId is string && data.folderId.size() <= 160)) &&
+        (!('folderName' in data) || (data.folderName is string && data.folderName.size() <= 120)) &&
+        (!('webViewLink' in data) || (data.webViewLink is string && data.webViewLink.size() <= 500)) &&
+        (!('thumbnailLink' in data) || (data.thumbnailLink is string && data.thumbnailLink.size() <= 90000)) &&
+        data.isPublic is bool;
+    }
+
+    function isValidAdminRegistry(data, adminId) {
+      return data.keys().hasAll(['id', 'displayName', 'email', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'uid', 'displayName', 'email', 'phone', 'designation',
+          'city', 'address', 'notes', 'status', 'isBootstrap', 'addedBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id == adminId &&
+        (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.status in ['active', 'suspended', 'revoked'] &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 80)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 240)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('isBootstrap' in data) || data.isBootstrap is bool) &&
+        (!('addedBy' in data) || (data.addedBy is string && data.addedBy.size() <= 160));
+    }
+
+    function isValidAdminInvite(data, emailKey) {
+      return data.keys().hasAll(['emailKey', 'email', 'displayName', 'status']) &&
+        data.keys().hasOnly([
+          'emailKey', 'email', 'uid', 'displayName', 'phone', 'designation',
+          'city', 'address', 'notes', 'status', 'addedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.emailKey == emailKey &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.status in ['active', 'suspended', 'revoked'] &&
+        (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 80)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 120)) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 240)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('addedBy' in data) || (data.addedBy is string && data.addedBy.size() <= 160));
+    }
+
+    function isValidTransaction(data, txId) {
+      return data.keys().hasAll(['id', 'fromUid', 'toUid', 'participantIds', 'type', 'method', 'amount', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'fromUid', 'toUid', 'participantIds', 'jobId', 'type', 'method',
+          'amount', 'status', 'reference', 'label', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == txId &&
+        data.fromUid is string && data.fromUid.size() >= 1 && data.fromUid.size() <= 128 &&
+        data.toUid is string && data.toUid.size() >= 1 && data.toUid.size() <= 128 &&
+        data.participantIds is list && data.participantIds.size() >= 1 && data.participantIds.size() <= 6 &&
+        (!('jobId' in data) || (data.jobId is string && data.jobId.size() <= 128)) &&
+        data.type in [
+          'deposit', 'withdrawal', 'escrow_lock', 'escrow_release', 'escrow_refund',
+          'referral_commission', 'subscription_payment', 'platform_fee',
+          'admin_credit', 'admin_debit', 'admin_payout'
+        ] &&
+        data.method in ['upi', 'card', 'wallet'] &&
+        data.amount is number && data.amount >= 0 && data.amount <= 1000000 &&
+        data.status in ['completed', 'held', 'disputed', 'refunded'] &&
+        (!('reference' in data) || (data.reference is string && data.reference.size() <= 120)) &&
+        (!('label' in data) || (data.label is string && data.label.size() <= 240));
+    }
+
     // ── Collection Rules ──────────────────────────────────────────────────
 
     // Connectivity probe doc (read-only)
@@ -286,35 +502,70 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // Admins registry (console-managed)
+    // Co-Admins registry (Prime Admin manages; owner & admins can read)
     match /admins/{adminId} {
-      allow get: if isValidId(adminId) && isOwner(adminId);
-      allow list, write: if false;
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminId) && isPrimeAdmin() &&
+        isValidAdminRegistry(incoming(), adminId);
+      allow delete: if isValidId(adminId) && isPrimeAdmin();
     }
 
-    // Private PII user profiles (strictly owner or admin)
+    // Email-keyed Co-Admin authorization registry for immediate Google Sign-In admin promotion
+    match /admin_emails/{emailKey} {
+      allow get: if isValidId(emailKey) && (
+        isAdmin() ||
+        (
+          isVerifiedUser() &&
+          ('email' in request.auth.token) &&
+          request.auth.token.email is string &&
+          emailKey == adminEmailKey()
+        )
+      );
+      allow list: if isAdmin();
+      allow create, update: if isValidId(emailKey) && isPrimeAdmin() &&
+        isValidAdminInvite(incoming(), emailKey);
+      allow delete: if isValidId(emailKey) && isPrimeAdmin();
+    }
+
+    // Private PII, KYC, and hashed PIN user profiles (strictly owner or admin)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
       allow create: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
         isValidUserPrivate(incoming(), userId) &&
-        (incoming().role == 'user' || isPrimeAdmin()) &&
-        incoming().verificationStatus == 'unverified' &&
+        (incoming().role == 'user' || isAdmin()) &&
+        (incoming().verificationStatus in ['unverified', 'pending'] || isAdmin()) &&
         incoming().accountStatus == 'active';
       allow update: if isValidId(userId) && isValidUserPrivate(incoming(), userId) && (
         isAdmin() ||
         (isOwner(userId) && isVerifiedUser() &&
           incoming().uid == existing().uid &&
           incoming().role == existing().role &&
-          incoming().verificationStatus == existing().verificationStatus &&
           incoming().accountStatus == existing().accountStatus &&
+          (
+            !('email' in incoming()) ||
+            incoming().email == existing().email ||
+            (existing().email == '' && isOwnPublicEmail(incoming()))
+          ) &&
+          (
+            incoming().verificationStatus == existing().verificationStatus ||
+            (existing().verificationStatus != 'verified' && incoming().verificationStatus in ['pending', 'unverified'])
+          ) &&
           (
             !('referredByCode' in existing()) ||
             existing().referredByCode == '' ||
             incoming().referredByCode == existing().referredByCode
           ) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'networkIdentity', 'phone', 'fullAddress', 'referredByCode', 'lastLoginAt', 'updatedAt'
+            'email', 'networkIdentity', 'phone', 'fullAddress', 'upiId', 'referredByCode',
+            'idType', 'idLastFour', 'aadhaarMasked', 'aadhaarFrontFileId', 'aadhaarFrontUrl',
+            'aadhaarBackFileId', 'aadhaarBackUrl', 'kycDocuments', 'businessRegNote',
+            'verificationStatus', 'pinHash', 'pinSalt', 'hasPin', 'pinSetAt', 'qualifications',
+            'themeMode', 'accentTheme', 'layoutDensity', 'dpiScale', 'textStyle', 'cardStyle',
+            'bottomNavStyle', 'headerStyle', 'sidebarStyle', 'reducedMotion', 'tactileFeedback',
+            'defaultStartTab', 'defaultMapView', 'language', 'pushEnabled',
+            'lastLoginAt', 'lastWorkAt', 'updatedAt'
           ]))
       );
       allow delete: if isAdmin();
@@ -327,8 +578,8 @@ service cloud.firestore {
       allow create: if isValidId(userId) && isOwner(userId) && isVerifiedUser() &&
         isValidUserPublic(incoming(), userId) &&
         isOwnPublicEmail(incoming()) &&
-        (incoming().role == 'user' || isPrimeAdmin()) &&
-        incoming().verificationStatus == 'unverified' &&
+        (incoming().role == 'user' || isAdmin()) &&
+        (incoming().verificationStatus in ['unverified', 'pending'] || isAdmin()) &&
         incoming().accountStatus == 'active';
       allow update: if isValidId(userId) && isValidUserPublic(incoming(), userId) && (
         isAdmin() ||
@@ -336,11 +587,15 @@ service cloud.firestore {
           isOwnPublicEmail(incoming()) &&
           incoming().uid == existing().uid &&
           incoming().role == existing().role &&
-          incoming().verificationStatus == existing().verificationStatus &&
           incoming().accountStatus == existing().accountStatus &&
+          (
+            incoming().verificationStatus == existing().verificationStatus ||
+            (existing().verificationStatus != 'verified' && incoming().verificationStatus in ['pending', 'unverified'])
+          ) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'displayName', 'email', 'businessName', 'networkIdentity', 'city',
-            'skills', 'avatarUrl', 'availableForWork', 'isPublic', 'updatedAt'
+            'skills', 'avatarUrl', 'availableForWork', 'verificationStatus', 'isPublic',
+            'lastLoginAt', 'lastWorkAt', 'updatedAt'
           ]))
       );
       allow delete: if isAdmin();
@@ -433,8 +688,15 @@ service cloud.firestore {
         (incoming().employerId == request.auth.uid || isAdmin());
       allow update: if isValidId(jobId) && isVerifiedUser() &&
         isValidJob(incoming(), jobId) &&
-        (existing().employerId == request.auth.uid || isAdmin()) &&
-        incoming().employerId == existing().employerId;
+        incoming().employerId == existing().employerId && (
+          existing().employerId == request.auth.uid ||
+          isAdmin() ||
+          (existing().assignedWorkerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['payoutVerifiedAt', 'updatedAt'])) ||
+          (existing().assignedWorkerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['escrowStatus', 'updatedAt']) &&
+            incoming().escrowStatus == 'disputed')
+        );
       allow delete: if isValidId(jobId) && isVerifiedUser() &&
         (existing().employerId == request.auth.uid || isAdmin());
     }
@@ -525,7 +787,67 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // Global app default view & appearance settings (public read for all users/guests; Admin-only writes)
+    // UPI wallet top-up & subscription payment verification requests (owner & admin)
+    match /payment_requests/{reqId} {
+      allow get: if isValidId(reqId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isValidId(reqId) && isVerifiedUser() &&
+        isValidPaymentRequest(incoming(), reqId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'pending';
+      allow update: if isValidId(reqId) && isAdmin() && isValidPaymentRequest(incoming(), reqId);
+      allow delete: if isValidId(reqId) && isAdmin();
+    }
+
+    // Google Drive media index mirrored in Firestore (public photos visible to signed-in users; KYC private)
+    match /drive_media/{fileId} {
+      allow get: if isValidId(fileId) && isSignedIn() && (
+        existing().isPublic == true ||
+        existing().ownerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.isPublic == true ||
+        resource.data.ownerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(fileId) && isVerifiedUser() &&
+        isValidDriveMedia(incoming(), fileId) &&
+        (incoming().ownerUid == request.auth.uid || isAdmin());
+      allow update: if isValidId(fileId) && isVerifiedUser() &&
+        isValidDriveMedia(incoming(), fileId) &&
+        (existing().ownerUid == request.auth.uid || isAdmin()) &&
+        incoming().ownerUid == existing().ownerUid;
+      allow delete: if isValidId(fileId) && isVerifiedUser() &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Real-time wallet ledger transactions (participating users & Admin)
+    match /transactions/{txId} {
+      allow get: if isValidId(txId) && isSignedIn() && (
+        existing().fromUid == request.auth.uid ||
+        existing().toUid == request.auth.uid ||
+        ('participantIds' in existing() && request.auth.uid in existing().participantIds) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        ('participantIds' in resource.data && request.auth.uid in resource.data.participantIds) ||
+        isAdmin()
+      );
+      allow create: if isValidId(txId) && isVerifiedUser() &&
+        isValidTransaction(incoming(), txId) &&
+        (
+          isAdmin() ||
+          incoming().fromUid == request.auth.uid ||
+          incoming().toUid == request.auth.uid
+        );
+      allow update: if isValidId(txId) && isAdmin() && isValidTransaction(incoming(), txId);
+      allow delete: if isValidId(txId) && isAdmin();
+    }
+
+    // Global app default view, appearance & commerce fee settings (public read; Admin-only writes)
     match /app_settings/{settingId} {
       allow get, list: if true;
       allow create, update: if isValidId(settingId) && isAdmin() &&
@@ -533,8 +855,41 @@ service cloud.firestore {
           'dpiScale', 'themeMode', 'accentTheme', 'textStyle', 'cardStyle',
           'layoutDensity', 'bottomNavStyle', 'headerStyle', 'sidebarStyle',
           'defaultStartTab', 'defaultMapView', 'reducedMotion',
-          'tactileFeedback', 'notifSoundEnabled', 'updatedBy', 'updatedAt'
+          'tactileFeedback', 'notifSoundEnabled',
+          'enableJobFees', 'jobAcceptanceFeePercent',
+          'adminUpiId', 'adminUpiPayeeName',
+          'referralCommissionPercent', 'referralL2Percent', 'referralL3Percent',
+          'referredUserBonusPercent', 'controllerCoupon', 'subscriptionPlans',
+          'subscriptionControl',
+          'updatedBy', 'updatedAt'
         ]);
+      allow delete: if isAdmin();
+    }
+
+    // One-time confirmation popups (stored until delivered to recipient, then deleted immediately)
+    match /delivery_popups/{popupId} {
+      allow get: if isValidId(popupId) && isSignedIn() &&
+        (existing().recipientUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() &&
+        (resource.data.recipientUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(popupId) && isVerifiedUser() &&
+        isValidDeliveryPopup(incoming(), popupId) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(popupId) && isVerifiedUser() &&
+        (existing().recipientUid == request.auth.uid || isAdmin());
+    }
+
+    // Email notification queue (compatible with Firebase Trigger Email from Firestore extension)
+    match /mail/{mailId} {
+      allow get: if isValidId(mailId) && isSignedIn() &&
+        (existing().recipientUid == request.auth.uid || existing().senderUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() &&
+        (resource.data.recipientUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(mailId) && isVerifiedUser() &&
+        isValidMail(incoming(), mailId) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
       allow delete: if isAdmin();
     }
   }

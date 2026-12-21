@@ -40,9 +40,14 @@ import {
   CATEGORY_PIN_STYLES,
   resolveCategoryPinVisual,
   resolveDefaultMapCamera,
-  spreadOverlappingPinCoords,
 } from '../utils/mapPinStyles';
 import { radiusKmToZoom, type SearchAreaFocus } from '../utils/areaSearchAndStep';
+import {
+  clusterMarkersForViewport,
+  createRafThrottle,
+  type MarkerCluster,
+  type ViewportBoundsBox,
+} from '../utils/mapClustering';
 
 export type CoMapStyle = 'street' | 'satellite' | 'clean';
 
@@ -261,6 +266,65 @@ function createWageMarkerIcon(params: {
   });
 }
 
+function createClusterMarkerIcon(params: {
+  count: number;
+  dominantCategory: JobCategory;
+  verifiedCount: number;
+  isDark: boolean;
+}) {
+  const styleCfg = CATEGORY_PIN_STYLES[params.dominantCategory] || CATEGORY_PIN_STYLES.other;
+  const accent = params.isDark ? styleCfg.accentDarkHex : styleCfg.accentHex;
+  const size = params.count >= 50 ? 46 : params.count >= 15 ? 42 : 36;
+
+  const wrap = document.createElement('button');
+  wrap.type = 'button';
+  wrap.setAttribute('aria-label', `${params.count} jobs in this area. Click to zoom in.`);
+  wrap.style.width = `${size}px`;
+  wrap.style.height = `${size}px`;
+  wrap.style.borderRadius = '9999px';
+  wrap.style.display = 'inline-flex';
+  wrap.style.flexDirection = 'column';
+  wrap.style.alignItems = 'center';
+  wrap.style.justifyContent = 'center';
+  wrap.style.background = params.isDark ? '#0f172a' : '#ffffff';
+  wrap.style.color = params.isDark ? '#f8fafc' : '#0f172a';
+  wrap.style.border = `3px solid ${accent}`;
+  wrap.style.boxShadow = params.isDark
+    ? '0 6px 18px rgba(0,0,0,0.48), 0 0 0 4px rgba(148,163,184,0.16)'
+    : '0 6px 16px rgba(15,23,42,0.20), 0 0 0 4px rgba(15,23,42,0.06)';
+  wrap.style.cursor = 'pointer';
+  wrap.style.transform = 'translate(-50%, -50%)';
+  wrap.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+  wrap.style.fontSize = params.count >= 50 ? '13px' : '12px';
+  wrap.style.fontWeight = '900';
+  wrap.style.lineHeight = '1';
+  wrap.style.padding = '0';
+
+  const countSpan = document.createElement('span');
+  countSpan.textContent = params.count > 99 ? '99+' : String(params.count);
+  wrap.appendChild(countSpan);
+
+  if (params.verifiedCount > 0) {
+    const dot = document.createElement('span');
+    dot.style.width = '6px';
+    dot.style.height = '6px';
+    dot.style.borderRadius = '9999px';
+    dot.style.backgroundColor = '#10B981';
+    dot.style.position = 'absolute';
+    dot.style.top = '-2px';
+    dot.style.right = '-2px';
+    dot.style.border = '1.5px solid #ffffff';
+    wrap.appendChild(dot);
+  }
+
+  return L.divIcon({
+    html: wrap,
+    className: 'rozgarmap-comap-cluster',
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+}
+
 function createUserLocationIcon() {
   const dot = document.createElement('div');
   dot.style.width = '16px';
@@ -350,20 +414,52 @@ export const CoMap: React.FC<CoMapProps> = ({
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
+  const clustersLayerRef = useRef<L.LayerGroup | null>(null);
+  const overlayLayerRef = useRef<L.LayerGroup | null>(null);
+  const jobMarkersMapRef = useRef<
+    Map<string, { marker: L.Marker; visualKey: string; lat: number; lng: number }>
+  >(new Map());
+  const clusterMarkersMapRef = useRef<
+    Map<string, { marker: L.Marker; visualKey: string; cluster: MarkerCluster<Job> }>
+  >(new Map());
+  const updatePreviewJobIdRef = useRef<(id: string | null) => void>(() => {});
   const pendingNearMeRef = useRef(false);
   const lastFittedKeyRef = useRef<string>('');
   const lastLiveCenteredRef = useRef<string>('');
   const lastAreaKeyRef = useRef<string>('');
+  const lastOverlayKeyRef = useRef<string>('');
 
   const [mapStyle, setMapStyle] = useState<CoMapStyle>('street');
   const [previewJobId, setPreviewJobId] = useState<string | null>(selectedJobId);
+  const [viewportSnapshot, setViewportSnapshot] = useState<{
+    zoom: number;
+    bounds: ViewportBoundsBox | null;
+  }>({ zoom: 13, bounds: null });
 
   const mappedJobs = useMemo(
     () => jobs.filter((j) => Number.isFinite(j.lat) && Number.isFinite(j.lng)),
     [jobs]
   );
 
-  const pinPoints = useMemo(() => spreadOverlappingPinCoords(mappedJobs), [mappedJobs]);
+  const alwaysIncludeIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (previewJobId) ids.add(previewJobId);
+    if (selectedJobId) ids.add(selectedJobId);
+    return ids;
+  }, [previewJobId, selectedJobId]);
+
+  const clusteredResult = useMemo(
+    () =>
+      clusterMarkersForViewport(mappedJobs, {
+        zoom: viewportSnapshot.zoom,
+        bounds: viewportSnapshot.bounds,
+        cellSizePx: 64,
+        maxClusterZoom: 15,
+        boundsPadRatio: 0.25,
+        alwaysIncludeIds,
+      }),
+    [mappedJobs, viewportSnapshot.zoom, viewportSnapshot.bounds, alwaysIncludeIds]
+  );
 
   const jobsFingerprint = useMemo(
     () =>
@@ -395,6 +491,7 @@ export const CoMap: React.FC<CoMapProps> = ({
     },
     [onPreviewJobChange]
   );
+  updatePreviewJobIdRef.current = updatePreviewJobId;
 
   // Sync external focus request (e.g. clicking "Locate on Map" from a job card)
   useEffect(() => {
@@ -511,31 +608,92 @@ export const CoMap: React.FC<CoMapProps> = ({
       attribution: tileCfg.attribution,
     }).addTo(map);
 
+    const overlayGroup = L.layerGroup().addTo(map);
+    const clustersGroup = L.layerGroup().addTo(map);
     const layerGroup = L.layerGroup().addTo(map);
     mapRef.current = map;
     tileLayerRef.current = baseLayer;
+    overlayLayerRef.current = overlayGroup;
+    clustersLayerRef.current = clustersGroup;
     markersLayerRef.current = layerGroup;
 
-    const safeInvalidate = () => {
+    let vpTimer = 0;
+    const syncViewport = () => {
       if (!alive || !isMapAlive(map)) return;
       try {
+        const b = map.getBounds();
+        setViewportSnapshot({
+          zoom: map.getZoom(),
+          bounds: {
+            south: b.getSouth(),
+            west: b.getWest(),
+            north: b.getNorth(),
+            east: b.getEast(),
+          },
+        });
+      } catch {
+        // Ignore transient bounds before first paint
+      }
+    };
+    const rafSyncViewport = createRafThrottle(syncViewport);
+    const scheduleViewportUpdate = () => {
+      if (vpTimer) window.clearTimeout(vpTimer);
+      vpTimer = window.setTimeout(() => {
+        vpTimer = 0;
+        rafSyncViewport();
+      }, 120);
+    };
+    syncViewport();
+    map.on('moveend zoomend', scheduleViewportUpdate);
+
+    let lastW = 0;
+    let lastH = 0;
+    let roTimer = 0;
+    let roRaf = 0;
+
+    const safeInvalidate = () => {
+      const node = containerRef.current;
+      if (!alive || !node || !isMapAlive(map)) return;
+      const w = node.clientWidth;
+      const h = node.clientHeight;
+      if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
+      lastW = w;
+      lastH = h;
+      try {
         map.invalidateSize({ animate: false });
+        scheduleViewportUpdate();
       } catch {
         // Ignore transient layout measurements during unmount
       }
     };
 
-    const timer = window.setTimeout(safeInvalidate, 120);
+    const scheduleInvalidate = () => {
+      if (roTimer) window.clearTimeout(roTimer);
+      roTimer = window.setTimeout(() => {
+        roTimer = 0;
+        if (roRaf) window.cancelAnimationFrame(roRaf);
+        roRaf = window.requestAnimationFrame(() => {
+          roRaf = 0;
+          safeInvalidate();
+        });
+      }, 120);
+    };
+
+    const timer = window.setTimeout(safeInvalidate, 140);
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
-      ro = new ResizeObserver(safeInvalidate);
+      ro = new ResizeObserver(scheduleInvalidate);
       ro.observe(containerRef.current);
     }
 
     return () => {
       alive = false;
       window.clearTimeout(timer);
+      if (vpTimer) window.clearTimeout(vpTimer);
+      rafSyncViewport.cancel();
+      if (roTimer) window.clearTimeout(roTimer);
+      if (roRaf) window.cancelAnimationFrame(roRaf);
       ro?.disconnect();
       try {
         map.stop();
@@ -547,8 +705,13 @@ export const CoMap: React.FC<CoMapProps> = ({
       }
       mapRef.current = null;
       tileLayerRef.current = null;
+      overlayLayerRef.current = null;
+      clustersLayerRef.current = null;
       markersLayerRef.current = null;
+      jobMarkersMapRef.current.clear();
+      clusterMarkersMapRef.current.clear();
       lastFittedKeyRef.current = '';
+      lastOverlayKeyRef.current = '';
     };
   }, []);
 
@@ -610,11 +773,10 @@ export const CoMap: React.FC<CoMapProps> = ({
     return () => window.clearTimeout(t);
   }, [userCoords, mappedJobs, jobsFingerprint, fitAllPins, isMapAlive, searchAreaFocus, areaFocusTick]);
 
-  // Render markers + searched area highlight ring
+  // Render overlays (searched area / user location / radius ring) only when changed
   useEffect(() => {
-    const layer = markersLayerRef.current;
-    if (!layer || !isMapAlive(mapRef.current)) return;
-    layer.clearLayers();
+    const overlayLayer = overlayLayerRef.current;
+    if (!overlayLayer || !isMapAlive(mapRef.current)) return;
 
     const effectiveRingKm =
       activeRadiusKm > 0
@@ -622,6 +784,19 @@ export const CoMap: React.FC<CoMapProps> = ({
         : searchAreaFocus?.radiusKm && searchAreaFocus.radiusKm > 0
         ? searchAreaFocus.radiusKm
         : 0;
+
+    const overlayKey = [
+      searchAreaFocus
+        ? `${searchAreaFocus.lat.toFixed(4)},${searchAreaFocus.lng.toFixed(4)}:${searchAreaFocus.label}`
+        : '',
+      userCoords ? `${userCoords.lat.toFixed(4)},${userCoords.lng.toFixed(4)}` : '',
+      effectiveRingKm,
+    ].join('|');
+
+    if (lastOverlayKeyRef.current === overlayKey) return;
+    lastOverlayKeyRef.current = overlayKey;
+
+    overlayLayer.clearLayers();
 
     if (searchAreaFocus) {
       if (effectiveRingKm > 0) {
@@ -633,14 +808,14 @@ export const CoMap: React.FC<CoMapProps> = ({
           fillColor: '#F59E0B',
           fillOpacity: 0.1,
           interactive: false,
-        }).addTo(layer);
+        }).addTo(overlayLayer);
       }
 
       L.marker([searchAreaFocus.lat, searchAreaFocus.lng], {
         icon: createSearchAreaIcon(searchAreaFocus.label),
         interactive: false,
         zIndexOffset: 750,
-      }).addTo(layer);
+      }).addTo(overlayLayer);
     }
 
     if (userCoords) {
@@ -653,22 +828,157 @@ export const CoMap: React.FC<CoMapProps> = ({
           fillColor: '#3B82F6',
           fillOpacity: 0.06,
           interactive: false,
-        }).addTo(layer);
+        }).addTo(overlayLayer);
       }
       L.marker([userCoords.lat, userCoords.lng], {
         icon: createUserLocationIcon(),
         interactive: false,
         zIndexOffset: 700,
-      }).addTo(layer);
+      }).addTo(overlayLayer);
+    }
+  }, [userCoords, searchAreaFocus, activeRadiusKm, isMapAlive]);
+
+  // Incrementally sync cluster markers and unclustered single job pins
+  useEffect(() => {
+    const layer = markersLayerRef.current;
+    const clustersLayer = clustersLayerRef.current;
+    if (!layer || !clustersLayer || !isMapAlive(mapRef.current)) return;
+
+    const existingClusters = clusterMarkersMapRef.current;
+    const seenClusterIds = new Set<string>();
+    for (const cluster of clusteredResult.clusters) {
+      seenClusterIds.add(cluster.id);
+      const visualKey = [
+        cluster.count,
+        cluster.dominantCategory,
+        cluster.verifiedCount,
+        isDark ? '1' : '0',
+      ].join('|');
+      const cached = existingClusters.get(cluster.id);
+      if (cached) {
+        cached.cluster = cluster;
+        if (cached.visualKey !== visualKey) {
+          cached.marker.setIcon(
+            createClusterMarkerIcon({
+              count: cluster.count,
+              dominantCategory: cluster.dominantCategory,
+              verifiedCount: cluster.verifiedCount,
+              isDark,
+            })
+          );
+          cached.visualKey = visualKey;
+        }
+        continue;
+      }
+
+      const entryRef = { cluster };
+      const clusterMarker = L.marker([cluster.lat, cluster.lng], {
+        icon: createClusterMarkerIcon({
+          count: cluster.count,
+          dominantCategory: cluster.dominantCategory,
+          verifiedCount: cluster.verifiedCount,
+          isDark,
+        }),
+        zIndexOffset: 520,
+      });
+      clusterMarker.on('click', () => {
+        const m = mapRef.current;
+        if (!isMapAlive(m)) return;
+        const pts = entryRef.cluster.items.map((j) => [j.lat, j.lng] as [number, number]);
+        if (pts.length > 1) {
+          const b = L.latLngBounds(pts);
+          m.fitBounds(b, {
+            padding: [48, 48],
+            maxZoom: Math.min(17, Math.max(m.getZoom() + 2, 15)),
+            animate: true,
+          });
+        } else {
+          m.setView([entryRef.cluster.lat, entryRef.cluster.lng], Math.min(17, m.getZoom() + 2), {
+            animate: true,
+          });
+        }
+      });
+      clusterMarker.addTo(clustersLayer);
+      existingClusters.set(cluster.id, {
+        marker: clusterMarker,
+        visualKey,
+        get cluster() {
+          return entryRef.cluster;
+        },
+        set cluster(next: MarkerCluster<Job>) {
+          entryRef.cluster = next;
+        },
+      });
+    }
+    for (const [id, entry] of existingClusters.entries()) {
+      if (!seenClusterIds.has(id)) {
+        clustersLayer.removeLayer(entry.marker);
+        existingClusters.delete(id);
+      }
     }
 
-    for (const { item: job, displayLat, displayLng } of pinPoints) {
+    const existing = jobMarkersMapRef.current;
+    const seenIds = new Set<string>();
+
+    for (const { item: job, displayLat, displayLng } of clusteredResult.singles) {
+      seenIds.add(job.id);
       const wage = formatJobWage(job);
       const isSelected = job.id === previewJobId || job.id === selectedJobId;
       const customCat =
         job.customCategory ||
         (typeof job.extra?.customCategory === 'string' ? job.extra.customCategory : '');
       const matchesHighlight = !highlightCategory || job.category === highlightCategory;
+      const isDimmed = Boolean(highlightCategory && !matchesHighlight && !isSelected);
+      const isGroupHighlighted = Boolean(highlightCategory && matchesHighlight && !isSelected);
+      const isEscrowFunded = job.escrowStatus === 'funded';
+      const isVerifiedEmployer = Boolean(job.employerVerified);
+      const zIndexOffset = isSelected
+        ? 650
+        : isGroupHighlighted
+        ? 420
+        : isVerifiedEmployer
+        ? 280
+        : 100;
+
+      const visualKey = [
+        wage.primary,
+        job.category,
+        customCat,
+        isDark ? '1' : '0',
+        isSelected ? '1' : '0',
+        isEscrowFunded ? '1' : '0',
+        isVerifiedEmployer ? '1' : '0',
+        isDimmed ? '1' : '0',
+        isGroupHighlighted ? '1' : '0',
+      ].join('|');
+
+      const cached = existing.get(job.id);
+      if (cached) {
+        if (cached.lat !== displayLat || cached.lng !== displayLng) {
+          cached.marker.setLatLng([displayLat, displayLng]);
+          cached.lat = displayLat;
+          cached.lng = displayLng;
+        }
+        if (cached.visualKey !== visualKey) {
+          cached.marker.setIcon(
+            createWageMarkerIcon({
+              labelText: wage.primary,
+              category: job.category,
+              customCategory: customCat,
+              isDark,
+              isSelected,
+              isEscrowFunded,
+              isVerifiedEmployer,
+              isDimmed,
+              isGroupHighlighted,
+            })
+          );
+          cached.marker.setZIndexOffset(zIndexOffset);
+          cached.visualKey = visualKey;
+        }
+        continue;
+      }
+
       const marker = L.marker([displayLat, displayLng], {
         icon: createWageMarkerIcon({
           labelText: wage.primary,
@@ -676,33 +986,31 @@ export const CoMap: React.FC<CoMapProps> = ({
           customCategory: customCat,
           isDark,
           isSelected,
-          isEscrowFunded: job.escrowStatus === 'funded',
-          isVerifiedEmployer: Boolean(job.employerVerified),
-          isDimmed: Boolean(highlightCategory && !matchesHighlight && !isSelected),
-          isGroupHighlighted: Boolean(highlightCategory && matchesHighlight && !isSelected),
+          isEscrowFunded,
+          isVerifiedEmployer,
+          isDimmed,
+          isGroupHighlighted,
         }),
-        zIndexOffset: isSelected ? 650 : highlightCategory && matchesHighlight ? 420 : job.employerVerified ? 280 : 100,
+        zIndexOffset,
       });
       marker.on('click', () => {
-        updatePreviewJobId(job.id);
+        updatePreviewJobIdRef.current(job.id);
+        const pos = marker.getLatLng();
         if (isMapAlive(mapRef.current)) {
-          mapRef.current.panTo([displayLat, displayLng], { animate: true });
+          mapRef.current.panTo(pos, { animate: true, duration: 0.25 });
         }
       });
       marker.addTo(layer);
+      existing.set(job.id, { marker, visualKey, lat: displayLat, lng: displayLng });
     }
-  }, [
-    pinPoints,
-    previewJobId,
-    selectedJobId,
-    userCoords,
-    searchAreaFocus,
-    activeRadiusKm,
-    highlightCategory,
-    isDark,
-    updatePreviewJobId,
-    isMapAlive,
-  ]);
+
+    for (const [id, entry] of existing.entries()) {
+      if (!seenIds.has(id)) {
+        layer.removeLayer(entry.marker);
+        existing.delete(id);
+      }
+    }
+  }, [clusteredResult, previewJobId, selectedJobId, highlightCategory, isDark, isMapAlive]);
 
   useEffect(() => {
     if (!userCoords || !pendingNearMeRef.current) return;

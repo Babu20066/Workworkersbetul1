@@ -288,5 +288,100 @@ test('checkEmployerJobPostAadhaar strictly requires Admin-approved Aadhaar doc b
     pushEnabled: false,
   });
   assert.equal(okRes.allowed, true);
+
+  // Verified with Front Aadhaar image ONLY (back optional / omitted) -> allowed
+  const frontOnlyRes = checkEmployerJobPostAadhaar(verifiedPub, {
+    uid: 'u1',
+    email: 'emp@example.com',
+    role: 'user',
+    phone: '+91 98765 43210',
+    fullAddress: 'Betul',
+    idType: 'aadhaar',
+    aadhaarFrontUrl: 'data:image/jpeg;base64,abc123',
+    verificationStatus: 'verified',
+    accountStatus: 'active',
+    language: 'en',
+    pushEnabled: false,
+  });
+  assert.equal(frontOnlyRes.allowed, true);
+});
+
+import {
+  areJobChargesEnabled,
+  computeWalletMetrics,
+  mergeCommerceConfig,
+  reconcileApprovedTopupTransactions,
+  resolveEffectiveJobFeePercent,
+} from './commerceAndProfile';
+
+test('computeWalletMetrics credits approved wallet_topup requests even before deposit tx row syncs and prevents double counting', () => {
+  const approvedReq = {
+    id: 'payreq_101',
+    uid: 'worker_1',
+    userName: 'Raju',
+    userEmail: 'raju@example.com',
+    purpose: 'wallet_topup' as const,
+    originalAmount: 500,
+    discountAmount: 0,
+    finalAmount: 500,
+    adminUpiId: 'admin@upi',
+    utrNumber: '429188271122',
+    receiptImageUrl: '',
+    status: 'approved' as const,
+    createdAt: '2026-12-10T10:00:00.000Z',
+    reviewedAt: '2026-12-10T10:05:00.000Z',
+  };
+
+  // Case A: Approved payment_request exists in Firestore/UI, but deposit tx row is missing -> STILL credits ₹500
+  const metricsNoTx = computeWalletMetrics('worker_1', [], [], [approvedReq]);
+  assert.equal(metricsNoTx.availableBalance, 500);
+
+  // Synthesized ledger entry includes UTR reference for chart & history
+  const reconciled = reconcileApprovedTopupTransactions('worker_1', [], [approvedReq]);
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0].type, 'deposit');
+  assert.equal(reconciled[0].amount, 500);
+
+  // Case B: Both Firestore deposit tx and Google Sheets deposit tx with same UTR reference exist -> no double counting!
+  const dupTxs = [
+    {
+      id: 'tx_fs_1',
+      fromUid: 'upi_topup',
+      toUid: 'worker_1',
+      participantIds: ['worker_1'],
+      type: 'deposit' as const,
+      method: 'upi' as const,
+      amount: 500,
+      status: 'completed' as const,
+      reference: 'UTR-88271122',
+      label: 'UPI Wallet Top-Up Approved (UTR: 429188271122)',
+      createdAt: '2026-12-10T10:05:00.000Z',
+    },
+    {
+      id: 'tx_sheet_1',
+      fromUid: 'upi_topup',
+      toUid: 'worker_1',
+      participantIds: ['worker_1'],
+      type: 'deposit' as const,
+      method: 'upi' as const,
+      amount: 500,
+      status: 'completed' as const,
+      reference: 'UTR-88271122',
+      label: 'UPI Wallet Top-Up Approved (UTR: 429188271122)',
+      createdAt: '2026-12-10T10:05:00.000Z',
+    },
+  ];
+  const metricsWithBoth = computeWalletMetrics('worker_1', dupTxs, [], [approvedReq]);
+  assert.equal(metricsWithBoth.availableBalance, 500);
+});
+
+test('enableJobFees toggle zeroes out effective job fee percent when disabled by Admin', () => {
+  const activeCfg = mergeCommerceConfig({ enableJobFees: true, jobAcceptanceFeePercent: 4 });
+  assert.equal(areJobChargesEnabled(activeCfg), true);
+  assert.equal(resolveEffectiveJobFeePercent(activeCfg), 4);
+
+  const waivedCfg = mergeCommerceConfig({ enableJobFees: false, jobAcceptanceFeePercent: 4 });
+  assert.equal(areJobChargesEnabled(waivedCfg), false);
+  assert.equal(resolveEffectiveJobFeePercent(waivedCfg), 0);
 });
 

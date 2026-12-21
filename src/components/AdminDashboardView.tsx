@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowRight,
   ArrowUpRight,
@@ -8,14 +9,17 @@ import {
   Ban,
   Check,
   CheckCircle2,
+  CloudUpload,
   Compass,
   Copy,
   Crown,
   Database,
   ExternalLink,
   FileImage,
+  Flame,
   Gift,
   GitFork,
+  HardDrive,
   KeyRound,
   LayoutDashboard,
   Loader2,
@@ -24,6 +28,7 @@ import {
   PlayCircle,
   QrCode,
   Receipt,
+  RefreshCw,
   RotateCw,
   Scale,
   Search,
@@ -43,6 +48,8 @@ import {
 } from 'lucide-react';
 import type {
   DriveStoredFile,
+  HyperResetResult,
+  InactiveCleanupResult,
   InstantReferralQueueItem,
   InstantReferralRules,
   InstantReferralTransferRecord,
@@ -54,6 +61,7 @@ import type {
   QualificationRecord,
   ReferralCommissionRecord,
   SettingsSection,
+  StorageBreakdownReport,
   Transaction,
   UserRole,
 } from '../types';
@@ -65,6 +73,7 @@ import {
 } from '../services/appsScriptBackend';
 import { DEFAULT_INSTANT_REFERRAL_RULES } from '../services/instantReferralEngine';
 import {
+  areJobChargesEnabled,
   buildUpiPayUri,
   collectUserKycDocuments,
   computeSharedAdminTreasury,
@@ -72,9 +81,15 @@ import {
   DEFAULT_COMMERCE_CONFIG,
   isPrimeAdminEmail,
   QUALIFICATION_LEVEL_OPTIONS,
+  resolveEffectiveJobFeePercent,
   resolveProfileCoreLockState,
   type ResolvedKycDocAsset,
 } from '../utils/commerceAndProfile';
+import {
+  findOneYearInactiveUsers,
+  formatStorageBytes,
+} from '../utils/adminStorageAndReset';
+import { formatExactKycTimestamp, formatKycDocLabel, hasPendingExtraKycDocs } from '../utils/deliveryPopupsAndKycStatus';
 import { formatINR, formatJobWage } from '../utils/geo';
 import { maskAadhaarNumber } from '../utils/validation';
 import { ApiKeysConfigPanel } from './ApiKeysConfigPanel';
@@ -134,6 +149,12 @@ interface AdminDashboardViewProps {
   onReconcileMissedReferrals?: () => Promise<void>;
   onRefreshInstantReferrals?: () => Promise<void>;
   driveFiles?: DriveStoredFile[];
+  onBulkSyncUsersToDriveAndSheet?: () => Promise<{
+    syncedCount: number;
+    createdCount: number;
+    updatedCount: number;
+    folderCount: number;
+  }>;
   commerceConfig?: PlatformCommerceConfig;
   onSaveCommerceConfig?: (next: PlatformCommerceConfig) => Promise<void>;
   appsScriptConnected: boolean;
@@ -181,11 +202,20 @@ interface AdminDashboardViewProps {
   firestoreWalletPaymentsCount?: number;
   onToggleSuspend: (uid: string, suspend: boolean) => Promise<void>;
   onToggleProfileCoreLock?: (uid: string, locked: boolean) => Promise<void>;
+  onToggleCoAdmin?: (
+    user: { uid: string; email: string; displayName: string; phone?: string; city?: string },
+    makeAdmin: boolean
+  ) => Promise<void>;
   onDeleteUser?: (uid: string) => Promise<void>;
   onModerateJob: (jobId: string, action: 'pause' | 'reopen' | 'delete') => Promise<void>;
   onResolveDispute: (job: Job, resolution: 'release_worker' | 'refund_employer') => Promise<void>;
   activeMapsKeyIndex?: number;
   onShiftMapsKey?: () => void;
+  storageBreakdown?: StorageBreakdownReport | null;
+  storageBreakdownLoading?: boolean;
+  onRefreshStorageBreakdown?: () => Promise<void>;
+  onCleanupInactiveUsers?: () => Promise<InactiveCleanupResult | void>;
+  onHyperResetPlatform?: () => Promise<HyperResetResult | void>;
 }
 
 interface LightboxDocState {
@@ -230,6 +260,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onReconcileMissedReferrals,
   onRefreshInstantReferrals,
   driveFiles = [],
+  onBulkSyncUsersToDriveAndSheet,
   commerceConfig = DEFAULT_COMMERCE_CONFIG,
   onSaveCommerceConfig,
   appsScriptConnected,
@@ -252,11 +283,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   firestoreWalletPaymentsCount = 0,
   onToggleSuspend,
   onToggleProfileCoreLock,
+  onToggleCoAdmin,
   onDeleteUser,
   onModerateJob,
   onResolveDispute,
   activeMapsKeyIndex,
   onShiftMapsKey,
+  storageBreakdown = null,
+  storageBreakdownLoading = false,
+  onRefreshStorageBreakdown,
+  onCleanupInactiveUsers,
+  onHyperResetPlatform,
 }) => {
   const [tab, setTabState] = useState<AdminConsoleTab>(initialTab || 'overview');
 
@@ -322,6 +359,29 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     walletAction?: 'credit' | 'debit' | 'payout';
     walletAmount?: number;
   } | null>(null);
+
+  // Storage Breakdown, 1-Year Cleanup, Fee Toggle & Hyper Reset states
+  const [hyperResetModalOpen, setHyperResetModalOpen] = useState(false);
+  const [hyperResetConfirmText, setHyperResetConfirmText] = useState('');
+  const [hyperResetBusy, setHyperResetBusy] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [feeToggleBusy, setFeeToggleBusy] = useState(false);
+  const [lastCleanupResult, setLastCleanupResult] = useState<InactiveCleanupResult | null>(null);
+  const [lastHyperResetResult, setLastHyperResetResult] = useState<HyperResetResult | null>(null);
+  const storageAutoFetchedRef = React.useRef(false);
+
+  useEffect(() => {
+    if (
+      tab === 'overview' &&
+      !storageBreakdown &&
+      !storageBreakdownLoading &&
+      onRefreshStorageBreakdown &&
+      !storageAutoFetchedRef.current
+    ) {
+      storageAutoFetchedRef.current = true;
+      void onRefreshStorageBreakdown();
+    }
+  }, [tab, storageBreakdown, storageBreakdownLoading, onRefreshStorageBreakdown]);
 
   useEffect(() => {
     if (inspectUserRequest?.uid) {
@@ -400,7 +460,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       const nextSusp = optimisticSuspended[p.uid];
       merged.push({
         uid: p.uid,
-        email: p.isPrimeAdmin ? (BOOTSTRAP_ADMIN_EMAIL || 'Prime Super Admin') : 'Sign in with Code.gs v2 for private email',
+        email: p.email || (p.isPrimeAdmin ? (BOOTSTRAP_ADMIN_EMAIL || 'Prime Super Admin') : 'No email synced yet'),
         role: p.isAdmin || p.isPrimeAdmin || p.role === 'admin' ? 'admin' : 'user',
         networkIdentity: p.networkIdentity,
         isAdmin: p.isAdmin,
@@ -468,7 +528,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const isAccountAdmin = (u: PrivateUser): boolean => {
     const prof = profileByUid[u.uid];
-    return Boolean(u.isAdmin || u.isPrimeAdmin || prof?.isAdmin || prof?.isPrimeAdmin || isPrimeAdminEmail(u.email));
+    return Boolean(
+      u.isAdmin ||
+        u.isPrimeAdmin ||
+        u.role === 'admin' ||
+        prof?.isAdmin ||
+        prof?.isPrimeAdmin ||
+        prof?.role === 'admin' ||
+        isPrimeAdminEmail(u.email)
+    );
   };
 
   const isAccountPrimeAdmin = (u: PrivateUser): boolean => {
@@ -480,6 +548,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     () => effectiveUsers.filter((u) => !isAccountAdmin(u)),
     [effectiveUsers, profileByUid]
   );
+
+  const oneYearInactiveUsers = useMemo(
+    () => findOneYearInactiveUsers(nonAdminUsers),
+    [nonAdminUsers]
+  );
+
+  const chargesEnabled = areJobChargesEnabled(commerceConfig);
+  const effectiveJobFeePct = resolveEffectiveJobFeePercent(commerceConfig);
 
   const allQualifications = useMemo(() => {
     const items: Array<{ profile: PublicProfile; qual: QualificationRecord }> = [];
@@ -561,14 +637,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     setPendingConfirm(req);
   };
 
-  // KYC Vault datasets (non-admin members only)
-  const pendingKycUsers = nonAdminUsers.filter((u) => u.verificationStatus === 'pending');
+  // KYC Vault datasets (non-admin members only; includes verified users who added new pending extra docs)
+  const pendingKycUsers = nonAdminUsers.filter(
+    (u) => u.verificationStatus === 'pending' || hasPendingExtraKycDocs(u)
+  );
   const verifiedKycUsers = nonAdminUsers.filter((u) => u.verificationStatus === 'verified');
   const rejectedKycUsers = nonAdminUsers.filter((u) => u.verificationStatus === 'rejected');
 
   const filteredKycUsers = nonAdminUsers
     .filter((u) => {
-      if (kycFilter === 'pending') return u.verificationStatus === 'pending';
+      if (kycFilter === 'pending')
+        return u.verificationStatus === 'pending' || hasPendingExtraKycDocs(u);
       if (kycFilter === 'verified') return u.verificationStatus === 'verified';
       if (kycFilter === 'rejected') return u.verificationStatus === 'rejected';
       return true;
@@ -1142,6 +1221,253 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <span className="px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 bg-indigo-600 text-white">
                 Cloud
               </span>
+            </div>
+          </div>
+
+          {/* Job Charges Switch + 3-Way Storage Breakdown + 1-Yr Inactive Cleanup & Hyper Reset */}
+          <div className="space-y-3">
+            {/* Quick Job Charges & Escrow Switch */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Sliders className="w-4 h-4 brand-text shrink-0" />
+                    Job Charges &amp; Escrow Wallet Check
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
+                      chargesEnabled
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                    }`}
+                  >
+                    {chargesEnabled
+                      ? `ON · ${effectiveJobFeePct}% Fee & Escrow`
+                      : 'OFF · Free Mode (₹0 Allowed)'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {chargesEnabled
+                    ? 'Platform deducts acceptance charges and verifies employer escrow wallet balance before hiring.'
+                    : 'Free Launch Mode: Workers & employers can apply, post jobs, and confirm hiring even with ₹0 wallet balance.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="admin-toggle-job-fees-btn"
+                disabled={feeToggleBusy || !onSaveCommerceConfig}
+                onClick={async () => {
+                  if (!onSaveCommerceConfig) return;
+                  setFeeToggleBusy(true);
+                  try {
+                    const nextEnabled = !chargesEnabled;
+                    await onSaveCommerceConfig({
+                      ...commerceConfig,
+                      enableJobFees: nextEnabled,
+                    });
+                    onNotify?.(
+                      nextEnabled
+                        ? `Job charges turned ON (${commerceConfig.jobAcceptanceFeePercent}% fee & escrow lock).`
+                        : 'Job charges turned OFF — ₹0 wallet users can now apply & approve freely.'
+                    );
+                  } finally {
+                    setFeeToggleBusy(false);
+                  }
+                }}
+                className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold shrink-0 inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 ${
+                  chargesEnabled
+                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90'
+                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                }`}
+              >
+                {feeToggleBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : chargesEnabled ? (
+                  <PauseCircle className="w-3.5 h-3.5" />
+                ) : (
+                  <PlayCircle className="w-3.5 h-3.5" />
+                )}
+                <span>{chargesEnabled ? 'Turn Charges OFF (₹0 Free)' : 'Turn Charges ON'}</span>
+              </button>
+            </div>
+
+            {/* Separated Storage Usage Analytics (Firebase · Google Sheets · Google Drive) */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <HardDrive className="w-4 h-4 brand-text shrink-0" />
+                    <span>Storage Breakdown: Firebase · Google Sheets · Google Drive</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {storageBreakdown
+                      ? `Total Combined: ${formatStorageBytes(storageBreakdown.combinedBytes)} · Generated ${formatShortDate(storageBreakdown.generatedAt)}`
+                      : 'Live separation of Photos/Media vs Text/Rows across all 3 cloud stores.'}
+                  </p>
+                </div>
+                {onRefreshStorageBreakdown && (
+                  <button
+                    type="button"
+                    disabled={storageBreakdownLoading}
+                    onClick={() => void onRefreshStorageBreakdown()}
+                    className="min-h-[34px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${storageBreakdownLoading ? 'animate-spin' : ''}`} />
+                    <span>{storageBreakdownLoading ? 'Analyzing...' : 'Analyze Storage'}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {[
+                  {
+                    key: 'firebase',
+                    title: 'Firebase (Firestore + RTDB)',
+                    bucket: storageBreakdown?.firebase,
+                    accent: 'border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20',
+                    badge: 'bg-indigo-600 text-white',
+                    unitLabel: 'Docs',
+                  },
+                  {
+                    key: 'sheets',
+                    title: 'Google Sheets (Ledger)',
+                    bucket: storageBreakdown?.sheets,
+                    accent: 'border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20',
+                    badge: 'bg-emerald-600 text-white',
+                    unitLabel: 'Rows',
+                  },
+                  {
+                    key: 'drive',
+                    title: 'Google Drive (Media & KYC)',
+                    bucket: storageBreakdown?.drive,
+                    accent: 'border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20',
+                    badge: 'bg-amber-600 text-white',
+                    unitLabel: 'Files',
+                  },
+                ].map((item) => (
+                  <div key={item.key} className={`rounded-xl border p-3.5 space-y-2 ${item.accent}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-900 dark:text-white truncate">
+                        {item.title}
+                      </span>
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${item.badge}`}>
+                        {item.bucket ? formatStorageBytes(item.bucket.totalBytes) : '—'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 px-2.5 py-1.5 border border-slate-200/60 dark:border-slate-800">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">Photos / Media</div>
+                        <div className="font-mono font-bold text-slate-900 dark:text-white">
+                          {item.bucket ? formatStorageBytes(item.bucket.mediaBytes) : '0 B'}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">
+                          {item.bucket ? `${item.bucket.mediaCount} imgs` : '0 imgs'}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 px-2.5 py-1.5 border border-slate-200/60 dark:border-slate-800">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">Text &amp; {item.unitLabel}</div>
+                        <div className="font-mono font-bold text-slate-900 dark:text-white">
+                          {item.bucket ? formatStorageBytes(item.bucket.textBytes) : '0 B'}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">
+                          {item.bucket ? `${item.bucket.recordsCount} ${item.unitLabel.toLowerCase()}` : `0 ${item.unitLabel.toLowerCase()}`}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 1-Year Inactive Account Cleanup + Pre-Launch Hyper Reset */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-2xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
+                      <Trash2 className="w-4 h-4 shrink-0" />
+                      1-Year Inactive User Cleanup
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200">
+                      {oneYearInactiveUsers.length} eligible
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-900/80 dark:text-amber-300/80 leading-relaxed">
+                    Removes non-admin users inactive for 365+ days along with their stale Drive photos &amp; Firebase profiles first to save storage. Admin accounts are always protected.
+                  </p>
+                  {lastCleanupResult && (
+                    <div className="text-[10px] font-mono text-amber-900 dark:text-amber-200 pt-1">
+                      Last run: {lastCleanupResult.deletedUsersCount} users · {lastCleanupResult.deletedDriveFilesCount} Drive files freed (~{formatStorageBytes(lastCleanupResult.freedEstimatedBytes)})
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={cleanupBusy || !onCleanupInactiveUsers || oneYearInactiveUsers.length === 0}
+                  onClick={() => {
+                    if (!onCleanupInactiveUsers) return;
+                    askConfirm({
+                      title: 'Clean 1-Year Inactive Accounts?',
+                      description: `Delete ${oneYearInactiveUsers.length} non-admin account(s) inactive for 365+ days and free their Drive photos & Firebase records? Active users and all Admin accounts stay untouched.`,
+                      confirmLabel: `Clean ${oneYearInactiveUsers.length} Account(s)`,
+                      destructive: true,
+                      onConfirm: async () => {
+                        setCleanupBusy(true);
+                        try {
+                          const res = await onCleanupInactiveUsers();
+                          if (res) setLastCleanupResult(res);
+                          await onRefreshStorageBreakdown?.();
+                        } finally {
+                          setCleanupBusy(false);
+                        }
+                      },
+                    });
+                  }}
+                  className="min-h-[38px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  {cleanupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                  <span>
+                    {oneYearInactiveUsers.length > 0
+                      ? `Purge ${oneYearInactiveUsers.length} Inactive Account(s)`
+                      : 'No 1-Yr Inactive Users'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="rounded-2xl border border-rose-200/80 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20 p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-rose-950 dark:text-rose-200 flex items-center gap-1.5">
+                      <Flame className="w-4 h-4 shrink-0" />
+                      Hyper Reset (Pre-Launch Clean Wipe)
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">
+                      Admins &amp; Keys Safe
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-rose-900/80 dark:text-rose-300/80 leading-relaxed">
+                    Wipes all test users, jobs, KYC docs, payments, chats, reviews &amp; Drive files across Firebase, RTDB, Sheets &amp; Drive — preserving only Admin accounts, API keys &amp; App settings.
+                  </p>
+                  {lastHyperResetResult && (
+                    <div className="text-[10px] font-mono text-rose-900 dark:text-rose-200 pt-1">
+                      Last wipe: {lastHyperResetResult.deletedCounts.firebaseDocs} FB · {lastHyperResetResult.deletedCounts.sheetRows} Sheet rows · {lastHyperResetResult.deletedCounts.driveFiles} Drive files
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid="admin-hyper-reset-btn"
+                  disabled={hyperResetBusy || !onHyperResetPlatform}
+                  onClick={() => {
+                    setHyperResetConfirmText('');
+                    setHyperResetModalOpen(true);
+                  }}
+                  className="min-h-[38px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Open Hyper Reset Console...</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1819,21 +2145,28 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           placeholder="Rejection note (optional)"
                           className="px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                         />
-                        {u.verificationStatus !== 'verified' && (
+                        {(u.verificationStatus !== 'verified' || hasPendingExtraKycDocs(u)) && (
                           <button
                             type="button"
                             disabled={isRowSyncing}
-                            onClick={() =>
+                            onClick={() => {
+                              const extraPendingOnly =
+                                u.verificationStatus === 'verified' && hasPendingExtraKycDocs(u);
                               askConfirm({
-                                title: `Approve & Lock KYC for ${memberName}?`,
-                                description:
-                                  'Approving marks this member as Identity Verified immediately while syncing to Google Sheets in the background.',
+                                title: extraPendingOnly
+                                  ? `Approve New Documents for ${memberName}?`
+                                  : `Approve & Lock KYC for ${memberName}?`,
+                                description: extraPendingOnly
+                                  ? 'This approves and permanently locks the newly added supporting documents while keeping the member verified.'
+                                  : 'Approving marks this member as Identity Verified immediately while syncing in the background.',
                                 details: [
                                   `Member: ${memberName} (${u.role})`,
-                                  `ID: ${(u.idType || 'none').toUpperCase()} ${u.idType === 'aadhaar' ? aadhaarLabel : u.idLastFour || '—'}`,
+                                  `Primary ID: ${formatKycDocLabel(u.idType)} ${u.idType === 'aadhaar' ? aadhaarLabel : u.idLastFour || '—'}`,
                                   `Documents Attached: ${docs.length}`,
                                 ],
-                                confirmLabel: 'Yes, Approve KYC',
+                                confirmLabel: extraPendingOnly
+                                  ? 'Approve & Lock New Docs'
+                                  : 'Yes, Approve KYC',
                                 onConfirm: () => {
                                   setOptimisticKyc((prev) => ({ ...prev, [u.uid]: 'verified' }));
                                   runBackgroundAction(
@@ -1848,12 +2181,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                       })
                                   );
                                 },
-                              })
-                            }
+                              });
+                            }}
                             className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap"
                           >
                             <Lock className="w-3.5 h-3.5" />
-                            Approve &amp; Lock
+                            {u.verificationStatus === 'verified' && hasPendingExtraKycDocs(u)
+                              ? 'Approve New Docs'
+                              : 'Approve & Lock'}
                           </button>
                         )}
                         {u.verificationStatus !== 'rejected' && (
@@ -3015,7 +3350,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 Active Job Fee Rate
               </div>
               <div className="font-mono text-lg font-bold tabular-nums brand-text mt-0.5">
-                {commerceConfig.jobAcceptanceFeePercent}%
+                {chargesEnabled ? `${effectiveJobFeePct}%` : 'Waived (OFF)'}
               </div>
             </div>
           </div>
@@ -3251,28 +3586,55 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="w-full min-h-[40px] pl-9 pr-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
               />
             </div>
-            <div className="inline-flex flex-wrap p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs">
-              {(
-                [
-                  { key: 'all', label: `All (${effectiveUsers.length})` },
-                  { key: 'pro', label: 'Pro Active' },
-                  { key: 'pending_kyc', label: 'KYC Pending' },
-                  { key: 'suspended', label: 'Suspended' },
-                ] as const
-              ).map((f) => (
+            <div className="flex flex-wrap items-center gap-2">
+              {onBulkSyncUsersToDriveAndSheet && (
                 <button
-                  key={f.key}
                   type="button"
-                  onClick={() => setUserFilter(f.key)}
-                  className={`px-3 py-1 rounded-lg font-semibold ${
-                    userFilter === f.key
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
+                  disabled={Boolean(busyKeys['bulk_sync_users'])}
+                  onClick={() =>
+                    runBackgroundAction(
+                      'bulk_sync_users',
+                      'Syncing all users to Google Sheet & Drive folders',
+                      async () => {
+                        await onBulkSyncUsersToDriveAndSheet();
+                      }
+                    )
+                  }
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60 shadow-xs"
                 >
-                  {f.label}
+                  {busyKeys['bulk_sync_users'] ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5" />
+                  )}
+                  {busyKeys['bulk_sync_users']
+                    ? 'Syncing Users…'
+                    : 'Sync All Users → Drive & Sheet'}
                 </button>
-              ))}
+              )}
+              <div className="inline-flex flex-wrap p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs">
+                {(
+                  [
+                    { key: 'all', label: `All (${effectiveUsers.length})` },
+                    { key: 'pro', label: 'Pro Active' },
+                    { key: 'pending_kyc', label: 'KYC Pending' },
+                    { key: 'suspended', label: 'Suspended' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.key}
+                    type="button"
+                    onClick={() => setUserFilter(f.key)}
+                    className={`px-3 py-1 rounded-lg font-semibold ${
+                      userFilter === f.key
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -3365,6 +3727,39 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           <Sliders className="w-3.5 h-3.5" />
                           Inspect 360°
                         </button>
+                        {isPrimeAdmin && onToggleCoAdmin && u.email && u.uid !== currentAdminUid && (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKeys[`coadmin:${u.uid}`])}
+                            onClick={() =>
+                              askConfirm({
+                                title: `Make ${memberName} a Co-Admin?`,
+                                description: `${memberName} (${u.email}) will get Co-Admin privileges across KYC approvals, users, jobs, and payments in Firebase & Google Sheets.`,
+                                confirmLabel: 'Yes, Make Co-Admin',
+                                onConfirm: () =>
+                                  runBackgroundAction(
+                                    `coadmin:${u.uid}`,
+                                    `Promoting ${memberName} to Co-Admin`,
+                                    () =>
+                                      onToggleCoAdmin(
+                                        {
+                                          uid: u.uid,
+                                          email: u.email,
+                                          displayName: memberName,
+                                          phone: u.phone,
+                                          city: prof?.city || u.fullAddress,
+                                        },
+                                        true
+                                      )
+                                  ),
+                              })
+                            }
+                            className="min-h-[40px] px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                          >
+                            <Shield className="w-3.5 h-3.5" />
+                            Co-Admin
+                          </button>
+                        )}
                         {onToggleProfileCoreLock && (
                           <button
                             type="button"
@@ -3437,6 +3832,43 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                             Delete
+                          </button>
+                        )}
+                      </div>
+                    ) : isPrimeAdmin && u.uid !== currentAdminUid ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {onToggleCoAdmin && u.email && (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKeys[`coadmin:${u.uid}`])}
+                            onClick={() =>
+                              askConfirm({
+                                title: `Revoke Co-Admin access for ${memberName}?`,
+                                description: `${memberName} will return to regular member permissions.`,
+                                confirmLabel: 'Yes, Revoke Admin',
+                                destructive: true,
+                                onConfirm: () =>
+                                  runBackgroundAction(
+                                    `coadmin:${u.uid}`,
+                                    `Revoking Co-Admin for ${memberName}`,
+                                    () =>
+                                      onToggleCoAdmin(
+                                        {
+                                          uid: u.uid,
+                                          email: u.email,
+                                          displayName: memberName,
+                                          phone: u.phone,
+                                          city: prof?.city || u.fullAddress,
+                                        },
+                                        false
+                                      )
+                                  ),
+                              })
+                            }
+                            className="min-h-[40px] px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Shield className="w-3.5 h-3.5" />
+                            Revoke Admin
                           </button>
                         )}
                       </div>
@@ -3547,8 +3979,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         ) : (
                           <>
                             <div>{u.verificationStatus}</div>
-                            <div className="text-[11px] font-mono text-slate-400 uppercase">
-                              {u.idType}
+                            <div className="text-[11px] font-mono text-slate-400 uppercase flex items-center gap-1.5 flex-wrap">
+                              <span>{u.idType}</span>
+                              <span>·</span>
+                              <span className={u.hasPin ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                                {u.hasPin ? 'PIN ✓' : 'No PIN'}
+                              </span>
                             </div>
                           </>
                         )}
@@ -3573,8 +4009,42 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         ) : rowIsAdmin ? (
                           <div className="inline-flex items-center gap-2">
                             <span className="text-xs text-slate-400">
-                              {u.uid === currentAdminUid ? 'Edit in Admin Profile' : 'Admin Account'}
+                              {u.uid === currentAdminUid ? 'Edit in Admin Profile' : 'Co-Admin'}
                             </span>
+                            {isPrimeAdmin && onToggleCoAdmin && u.email && u.uid !== currentAdminUid && (
+                              <button
+                                type="button"
+                                disabled={Boolean(busyKeys[`coadmin:${u.uid}`])}
+                                onClick={() =>
+                                  askConfirm({
+                                    title: `Revoke Co-Admin access for ${memberName}?`,
+                                    description: `${memberName} will return to regular member permissions.`,
+                                    confirmLabel: 'Yes, Revoke Admin',
+                                    destructive: true,
+                                    onConfirm: () =>
+                                      runBackgroundAction(
+                                        `coadmin:${u.uid}`,
+                                        `Revoking Co-Admin for ${memberName}`,
+                                        () =>
+                                          onToggleCoAdmin(
+                                            {
+                                              uid: u.uid,
+                                              email: u.email,
+                                              displayName: memberName,
+                                              phone: u.phone,
+                                              city: prof?.city || u.fullAddress,
+                                            },
+                                            false
+                                          )
+                                      ),
+                                  })
+                                }
+                                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 disabled:opacity-50"
+                              >
+                                <Shield className="w-3 h-3" />
+                                Revoke Admin
+                              </button>
+                            )}
                             {isPrimeAdmin && onDeleteUser && u.uid !== currentAdminUid && (
                               <button
                                 type="button"
@@ -3618,6 +4088,39 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                               <Sliders className="w-3.5 h-3.5" />
                               Inspect 360°
                             </button>
+                            {isPrimeAdmin && onToggleCoAdmin && u.email && u.uid !== currentAdminUid && (
+                              <button
+                                type="button"
+                                disabled={Boolean(busyKeys[`coadmin:${u.uid}`])}
+                                onClick={() =>
+                                  askConfirm({
+                                    title: `Make ${memberName} a Co-Admin?`,
+                                    description: `${memberName} (${u.email}) will receive Co-Admin access across KYC, Users, Jobs, and Payments.`,
+                                    confirmLabel: 'Yes, Make Co-Admin',
+                                    onConfirm: () =>
+                                      runBackgroundAction(
+                                        `coadmin:${u.uid}`,
+                                        `Promoting ${memberName} to Co-Admin`,
+                                        () =>
+                                          onToggleCoAdmin(
+                                            {
+                                              uid: u.uid,
+                                              email: u.email,
+                                              displayName: memberName,
+                                              phone: u.phone,
+                                              city: prof?.city || u.fullAddress,
+                                            },
+                                            true
+                                          )
+                                      ),
+                                  })
+                                }
+                                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-indigo-300 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                              >
+                                <Shield className="w-3 h-3" />
+                                Make Co-Admin
+                              </button>
+                            )}
                             {onToggleProfileCoreLock && (() => {
                               const rowCoreLock = resolveProfileCoreLockState(prof, u);
                               const rowLocked =
@@ -4368,6 +4871,117 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 }}
                 className="max-h-[78vh] max-w-full rounded-xl object-contain shadow-2xl"
               />
+            </div>
+          </div>
+        </OverlayPortal>
+      )}
+
+      {/* Hyper Reset Pre-Launch Confirmation Modal — Requires typed RESET */}
+      {hyperResetModalOpen && (
+        <OverlayPortal>
+          <div
+            className={`fixed inset-0 ${OVERLAY_Z.workspaceConfirm} bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4`}
+            onClick={() => {
+              if (!hyperResetBusy) setHyperResetModalOpen(false);
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
+            >
+              <div className="p-4 sm:p-5 border-b border-rose-100 dark:border-rose-900/50 bg-rose-50/80 dark:bg-rose-950/40 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                    <Flame className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-rose-950 dark:text-rose-100">
+                      Confirm Pre-Launch Hyper Reset
+                    </h3>
+                    <p className="text-[11px] text-rose-800/80 dark:text-rose-300/80 mt-0.5">
+                      Irreversible test-data wipe before public launch
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={hyperResetBusy}
+                  onClick={() => setHyperResetModalOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 sm:p-5 space-y-3 text-xs">
+                <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20 p-3 space-y-1 text-rose-900 dark:text-rose-200">
+                  <div className="font-bold">Will Delete Everything Across Firebase, RTDB, Sheets &amp; Drive:</div>
+                  <div>• All non-admin user profiles, KYC docs &amp; uploaded Drive photos</div>
+                  <div>• All jobs, applications, chats, notifications, OTPs &amp; reviews</div>
+                  <div>• All test transactions, UPI payment requests &amp; payouts</div>
+                </div>
+
+                <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-3 space-y-1 text-emerald-900 dark:text-emerald-200">
+                  <div className="font-bold">Will Keep Strictly Untouched:</div>
+                  <div>• Admin &amp; Co-Admin accounts + access registry</div>
+                  <div>• API Keys, Apps Script config, theme styles &amp; fee settings</div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Type <span className="font-mono text-rose-600 dark:text-rose-400">RESET</span> to confirm:
+                  </label>
+                  <input
+                    type="text"
+                    value={hyperResetConfirmText}
+                    onChange={(e) => setHyperResetConfirmText(e.target.value)}
+                    placeholder="Type RESET here"
+                    disabled={hyperResetBusy}
+                    autoFocus
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+                  />
+                </div>
+              </div>
+
+              <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2 bg-slate-50/60 dark:bg-slate-950/40">
+                <button
+                  type="button"
+                  disabled={hyperResetBusy}
+                  onClick={() => setHyperResetModalOpen(false)}
+                  className="min-h-[38px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    hyperResetBusy ||
+                    !onHyperResetPlatform ||
+                    hyperResetConfirmText.trim().toUpperCase() !== 'RESET'
+                  }
+                  onClick={async () => {
+                    if (!onHyperResetPlatform) return;
+                    setHyperResetBusy(true);
+                    try {
+                      const res = await onHyperResetPlatform();
+                      if (res) setLastHyperResetResult(res);
+                      setHyperResetModalOpen(false);
+                      setHyperResetConfirmText('');
+                      await onRefreshStorageBreakdown?.();
+                    } finally {
+                      setHyperResetBusy(false);
+                    }
+                  }}
+                  className="min-h-[38px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  {hyperResetBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Flame className="w-3.5 h-3.5" />
+                  )}
+                  <span>{hyperResetBusy ? 'Wiping Platform...' : 'Confirm Hyper Reset'}</span>
+                </button>
+              </div>
             </div>
           </div>
         </OverlayPortal>

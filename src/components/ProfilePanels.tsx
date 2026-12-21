@@ -9,6 +9,7 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   ExternalLink,
   Eye,
@@ -21,9 +22,11 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Instagram,
+  KeyRound,
   Laptop,
   Loader2,
   Lock,
+  Mail,
   MapPin,
   Pencil,
   Phone,
@@ -62,8 +65,22 @@ import {
   type UserRole,
 } from '../types';
 import { computeAadhaarIdentityHash, getDriveImageSrc, isSafeHttpUrl } from '../services/appsScriptBackend';
-import { getCurrentFirebaseUser, isFirebaseConfigured, syncUserToFirestore } from '../services/firebaseService';
+import {
+  generatePinSalt,
+  getCurrentFirebaseUser,
+  hashUserPin,
+  isFirebaseConfigured,
+  isValidSixDigitPin,
+  syncUserToFirestore,
+} from '../services/firebaseService';
 import { OverlayPortal, OVERLAY_Z } from './OverlayPortal';
+import { KycDocStatusStrip } from './KycDocStatusStrip';
+import {
+  DEFAULT_KYC_DOC_OPTIONS,
+  formatKycDocLabel,
+  normalizePrivateKycDocuments,
+  type KycDocVisualStatus,
+} from '../utils/deliveryPopupsAndKycStatus';
 import { ProfileReferralTreeSection, ProfileReferredByBanner } from './ProfileReferralTreeSection';
 import {
   buildReferralTree,
@@ -83,10 +100,13 @@ import { compressImageToMaxKb, MAX_COMPRESSED_IMAGE_BYTES } from '../utils/media
 import { startEagerDrivePhotoUpload } from '../utils/eagerPhotoUpload';
 import {
   formatAadhaarInput,
+  formatKycDocumentInput,
+  getKycDocumentInputMeta,
   maskAadhaarNumber,
   normalizeIndianPhoneDigits,
   validateAadhaarNumber,
   validateIndianPhone,
+  validateKycDocumentNumber,
 } from '../utils/validation';
 import { computeProfileCompletion, evaluateMemberActivity } from '../utils/memberActivity';
 import {
@@ -244,6 +264,7 @@ interface ProfileEditorPanelProps {
   uid: string | null;
   isAdmin?: boolean;
   isPrimeAdmin?: boolean;
+  userEmail?: string;
   publicProfile: PublicProfile | null;
   privateUser: PrivateUser | null;
   reviews: Review[];
@@ -255,7 +276,7 @@ interface ProfileEditorPanelProps {
   appsScriptConnected: boolean;
   onRequireAuth: () => void;
   onOpenAppsScriptSetup: () => void;
-  onOpenKycSection?: () => void;
+  onOpenKycSection?: (docType?: Exclude<IdDocType, 'none'>, status?: KycDocVisualStatus) => void;
   onOpenResume?: () => void;
   onInspectMember?: (uid: string) => void;
   onOpenReferralsHub?: () => void;
@@ -283,11 +304,16 @@ interface ProfileEditorPanelProps {
       extra: Record<string, unknown>;
     }>,
     priv: Partial<{
+      email: string;
       role: UserRole;
       networkIdentity: NetworkIdentity;
       phone: string;
       fullAddress: string;
       upiId: string;
+      pinHash: string;
+      pinSalt: string;
+      hasPin: boolean;
+      pinSetAt: string;
       extra: Record<string, unknown>;
     }>,
     opts?: {
@@ -301,6 +327,7 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
   uid,
   isAdmin = false,
   isPrimeAdmin = false,
+  userEmail,
   publicProfile,
   privateUser,
   reviews,
@@ -385,6 +412,10 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
   const [previewMarksheet, setPreviewMarksheet] = useState<QualificationRecord | null>(null);
 
   const [saving, setSaving] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinConfirmInput, setPinConfirmInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [savingPin, setSavingPin] = useState(false);
   const [pendingIdentitySwitch, setPendingIdentitySwitch] = useState<NetworkIdentity | null>(null);
   const [switchingIdentity, setSwitchingIdentity] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -850,6 +881,61 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
       setIdentityError(err instanceof Error ? err.message : 'Unable to save profile changes.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const resolvedGoogleEmail =
+    privateUser.email ||
+    publicProfile.email ||
+    userEmail ||
+    getCurrentFirebaseUser()?.email ||
+    '';
+
+  const handleSaveSecurityPin = async () => {
+    setPinError(null);
+    if (!isValidSixDigitPin(pinInput)) {
+      setPinError('Enter an exact 6-digit numeric Security PIN (0-9).');
+      return;
+    }
+    if (pinInput !== pinConfirmInput) {
+      setPinError('Both 6-digit PIN entries must match.');
+      return;
+    }
+    setSavingPin(true);
+    try {
+      const salt = generatePinSalt();
+      const pinHash = await hashUserPin(pinInput, salt);
+      const pinSetAt = new Date().toISOString();
+      const pinPrivPatch = {
+        ...(resolvedGoogleEmail ? { email: resolvedGoogleEmail } : {}),
+        pinHash,
+        pinSalt: salt,
+        hasPin: true,
+        pinSetAt,
+      };
+      await onSaveProfile({}, pinPrivPatch, {
+        taskLabel: 'Save 6-Digit Security PIN',
+      });
+      const activeFbUser = getCurrentFirebaseUser();
+      if (isFirebaseConfigured() && activeFbUser && activeFbUser.uid === uid) {
+        void syncUserToFirestore({
+          uid,
+          email: resolvedGoogleEmail || activeFbUser.email || '',
+          displayName: publicProfile.displayName,
+          publicProfile,
+          privateUser: {
+            ...privateUser,
+            ...pinPrivPatch,
+          },
+        });
+      }
+      setPinInput('');
+      setPinConfirmInput('');
+      flashSaved('6-digit Security PIN saved securely to Firebase & Sheet.');
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'Unable to save 6-digit PIN.');
+    } finally {
+      setSavingPin(false);
     }
   };
 
@@ -1676,6 +1762,26 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
 
             <div className="p-4 sm:p-5 space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                    <Mail className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    Google Account Email (Auto-filled &amp; Locked)
+                  </label>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Verified via Google
+                  </span>
+                </div>
+                <input
+                  type="email"
+                  value={resolvedGoogleEmail || 'Signed in with Google'}
+                  readOnly
+                  disabled
+                  className="w-full min-h-[42px] px-3 py-2 text-sm font-mono rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 cursor-not-allowed"
+                />
+              </div>
+
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
@@ -1996,6 +2102,94 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
                     Only visible to you and Admin so your referral commission &amp; payouts can be transferred directly to your bank via UPI.
                   </p>
                 )}
+              </div>
+            </div>
+          </section>
+
+          {/* SECTION 5: 6-Digit Account Security PIN (Replaces Password) */}
+          <section
+            className={`rounded-2xl border ${activeCoverTheme.cardBorder} bg-white dark:bg-slate-900 overflow-hidden`}
+          >
+            <div
+              className={`px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 ${activeCoverTheme.cardHeaderBg} flex flex-wrap items-center justify-between gap-2`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <span
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${activeCoverTheme.iconSubtle}`}
+                >
+                  <KeyRound className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+                    6-Digit Security PIN (Passwordless Protection)
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Replace passwords with a 6-digit numeric PIN stored as an encrypted hash in Firebase &amp; Google Sheet.
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg ${
+                  privateUser.hasPin
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {privateUser.hasPin ? '6-Digit PIN Active ✓' : 'PIN Not Set'}
+              </span>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-3">
+              {pinError && (
+                <div className="rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  {pinError}
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    {privateUser.hasPin ? 'New 6-Digit PIN' : 'Set 6-Digit PIN'}
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={pinInput}
+                    onChange={(e) => {
+                      setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      setPinError(null);
+                    }}
+                    placeholder="••••••"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tracking-[0.3em] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Confirm 6-Digit PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={pinConfirmInput}
+                    onChange={(e) => {
+                      setPinConfirmInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      setPinError(null);
+                    }}
+                    placeholder="••••••"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tracking-[0.3em] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={savingPin || pinInput.length !== 6 || pinConfirmInput.length !== 6}
+                  onClick={() => void handleSaveSecurityPin()}
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                >
+                  {savingPin ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                  {savingPin ? 'Saving PIN...' : privateUser.hasPin ? 'Update 6-Digit PIN' : 'Save 6-Digit PIN'}
+                </button>
               </div>
             </div>
           </section>
@@ -2727,84 +2921,58 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
         />
       )}
 
-      {/* Aadhaar KYC Profile Shortcut Card */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 density-pad flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
-          <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+      {/* Aadhaar KYC Profile Shortcut Card + Single-Line 5-Document Status Strip */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 density-pad space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+              {privateUser.verificationStatus === 'verified' ? (
+                <Lock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              )}
+              <span>KYC Identity Verification</span>
+            </div>
             {privateUser.verificationStatus === 'verified' ? (
-              <Lock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <p className="text-xs text-emerald-700 dark:text-emerald-400 leading-relaxed">
+                Verified &amp; Permanently Locked by Admin · ID{' '}
+                <span className="font-mono font-semibold">
+                  {privateUser.aadhaarMasked || maskAadhaarNumber(privateUser.idLastFour || '')}
+                </span>
+              </p>
             ) : (
-              <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Submit any 1 primary ID (temporary lock until Admin approves) plus optional extra documents.
+              </p>
             )}
-            <span>KYC Identity Verification</span>
           </div>
-          {privateUser.verificationStatus === 'verified' ? (
-            <p className="text-xs text-emerald-700 dark:text-emerald-400 leading-relaxed">
-              Verified &amp; Permanently Locked by Admin · ID{' '}
-              <span className="font-mono font-semibold">
-                {privateUser.aadhaarMasked || maskAadhaarNumber(privateUser.idLastFour || '')}
-              </span>
-            </p>
-          ) : (
-            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Submit any 1 primary ID (temporary lock until Admin approves) plus optional extra documents.
-            </p>
+          {onOpenKycSection && (
+            <button
+              type="button"
+              onClick={() => onOpenKycSection()}
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+            >
+              {privateUser.verificationStatus === 'verified' ? 'View Locked KYC' : 'Manage KYC'}
+            </button>
           )}
         </div>
-        {onOpenKycSection && (
-          <button
-            type="button"
-            onClick={onOpenKycSection}
-            className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
-          >
-            {privateUser.verificationStatus === 'verified' ? 'View Locked KYC' : 'Manage KYC'}
-          </button>
-        )}
+
+        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800">
+          <KycDocStatusStrip
+            privateUser={privateUser}
+            onSelectDoc={(docType, status) => onOpenKycSection?.(docType, status)}
+          />
+        </div>
       </div>
     </div>
   );
 };
 
-const KYC_DOC_OPTIONS: Array<{
-  key: Exclude<IdDocType, 'none'>;
-  label: string;
-  shortLabel: string;
-  placeholder: string;
-}> = [
-  {
-    key: 'aadhaar',
-    label: 'Aadhaar Card (12-Digit + Front & Back Photos)',
-    shortLabel: 'Aadhaar Card',
-    placeholder: '1234 5678 9012',
-  },
-  {
-    key: 'pan',
-    label: 'PAN Card',
-    shortLabel: 'PAN Card',
-    placeholder: 'e.g., ABCDE1234F (or last 4-6 chars)',
-  },
-  {
-    key: 'gst',
-    label: 'Shop GST Certificate',
-    shortLabel: 'GST Certificate',
-    placeholder: 'e.g., 23ABCDE1234F1Z5',
-  },
-  {
-    key: 'trade_license',
-    label: 'Municipal Trade License',
-    shortLabel: 'Trade License',
-    placeholder: 'e.g., TL-4829',
-  },
-  {
-    key: 'passport',
-    label: 'Passport / National ID',
-    shortLabel: 'Passport',
-    placeholder: 'e.g., M4829102',
-  },
-];
+const KYC_DOC_OPTIONS = DEFAULT_KYC_DOC_OPTIONS;
+const MAX_TOTAL_KYC_DOCS = 10;
 
-function getKycDocLabel(docType: IdDocType): string {
-  return KYC_DOC_OPTIONS.find((d) => d.key === docType)?.shortLabel || docType.toUpperCase();
+function getKycDocLabel(docType: IdDocType, customLabel?: string): string {
+  return formatKycDocLabel(docType, customLabel);
 }
 
 function maskGenericDocNumber(raw: string): string {
@@ -2814,42 +2982,7 @@ function maskGenericDocNumber(raw: string): string {
 }
 
 function deriveNormalizedKycDocs(privateUser: PrivateUser): KycDocumentItem[] {
-  const isPermanent =
-    privateUser.verificationStatus === 'verified' || Boolean(privateUser.aadhaarLocked);
-  if (Array.isArray(privateUser.kycDocuments) && privateUser.kycDocuments.length > 0) {
-    return privateUser.kycDocuments.map((doc, idx) => ({
-      ...doc,
-      isPrimary: idx === 0 ? true : Boolean(doc.isPrimary),
-      lockState: isPermanent ? 'permanent' : doc.lockState || 'temporary',
-    }));
-  }
-  if (
-    privateUser.idType &&
-    privateUser.idType !== 'none' &&
-    (privateUser.idLastFour || privateUser.aadhaarMasked)
-  ) {
-    const masked =
-      privateUser.idType === 'aadhaar'
-        ? privateUser.aadhaarMasked || maskAadhaarNumber(privateUser.idLastFour || '')
-        : maskGenericDocNumber(privateUser.idLastFour || '');
-    return [
-      {
-        id: `kyc_primary_${privateUser.idType}`,
-        docType: privateUser.idType,
-        docNumberMasked: masked,
-        idLastFour: (privateUser.idLastFour || '').slice(-4),
-        frontFileId: privateUser.aadhaarFrontFileId,
-        frontUrl: privateUser.aadhaarFrontUrl,
-        backFileId: privateUser.aadhaarBackFileId,
-        backUrl: privateUser.aadhaarBackUrl,
-        note: privateUser.businessRegNote,
-        isPrimary: true,
-        lockState: isPermanent ? 'permanent' : 'temporary',
-        addedAt: privateUser.updatedAt || privateUser.createdAt || new Date().toISOString(),
-      },
-    ];
-  }
-  return [];
+  return normalizePrivateKycDocuments(privateUser);
 }
 
 interface KycVerificationPanelProps {
@@ -2910,6 +3043,11 @@ interface KycVerificationPanelProps {
     tone?: 'confirm' | 'destructive' | 'info';
     onConfirm: () => void | Promise<void>;
   }) => void;
+  requestedDocFocus?: {
+    docType: Exclude<IdDocType, 'none'>;
+    status: KycDocVisualStatus;
+    nonce: number;
+  } | null;
 }
 
 function isRenderablePreview(url?: string): boolean {
@@ -2930,15 +3068,23 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
   onSubmitVerification,
   onSaveKycDocuments,
   onRequestConfirm,
+  requestedDocFocus = null,
 }) => {
   const kycFileInputRef = useRef<HTMLInputElement | null>(null);
   const frontInputRef = useRef<HTMLInputElement | null>(null);
   const backInputRef = useRef<HTMLInputElement | null>(null);
   const optFrontInputRef = useRef<HTMLInputElement | null>(null);
   const optBackInputRef = useRef<HTMLInputElement | null>(null);
+  const primaryFormRef = useRef<HTMLFormElement | null>(null);
+  const optionalFormRef = useRef<HTMLFormElement | null>(null);
+  const [inspectedDoc, setInspectedDoc] = useState<{
+    doc: KycDocumentItem;
+    status: KycDocVisualStatus;
+  } | null>(null);
 
   // Primary doc draft inputs (when no primary doc is temporarily/permanently locked yet)
   const [idType, setIdType] = useState<Exclude<IdDocType, 'none'>>('aadhaar');
+  const [primaryCustomLabel, setPrimaryCustomLabel] = useState('');
   const [aadhaarInput, setAadhaarInput] = useState('');
   const [otherIdNumber, setOtherIdNumber] = useState('');
   const [businessRegNote, setBusinessRegNote] = useState(privateUser?.businessRegNote || '');
@@ -2949,9 +3095,10 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
   const [draftBackFileId, setDraftBackFileId] = useState('');
   const [draftBackFile, setDraftBackFile] = useState<File | null>(null);
 
-  // Optional additional doc form (unlocked only after 1 primary doc is locked)
+  // Additional / supporting document form (available both before AND after Aadhaar verification)
   const [showAddOptional, setShowAddOptional] = useState(false);
   const [optDocType, setOptDocType] = useState<Exclude<IdDocType, 'none'>>('pan');
+  const [optCustomLabel, setOptCustomLabel] = useState('');
   const [optNumber, setOptNumber] = useState('');
   const [optNote, setOptNote] = useState('');
   const [optFrontUrl, setOptFrontUrl] = useState('');
@@ -3072,18 +3219,82 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
   const kycDocs = deriveNormalizedKycDocs(privateUser);
   const primaryDoc = kycDocs.find((d) => d.isPrimary) || kycDocs[0] || null;
   const optionalDocs = primaryDoc ? kycDocs.filter((d) => d.id !== primaryDoc.id) : [];
-  const usedDocTypes = new Set<Exclude<IdDocType, 'none'>>(kycDocs.map((d) => d.docType));
-  const availableOptionalTypes = KYC_DOC_OPTIONS.filter((opt) => !usedDocTypes.has(opt.key));
+  const usedDocTypes = new Set<Exclude<IdDocType, 'none'>>(
+    kycDocs.filter((d) => d.docType !== 'other').map((d) => d.docType)
+  );
+  const availableOptionalTypes = KYC_DOC_OPTIONS.filter(
+    (opt) => opt.key === 'other' || !usedDocTypes.has(opt.key)
+  );
+  const canAddMoreDocs = Boolean(
+    primaryDoc && kycDocs.length < MAX_TOTAL_KYC_DOCS && availableOptionalTypes.length > 0
+  );
 
-  // Ensure optional selector always points to an available unused document type
+  // Ensure optional selector always points to an available unused document type (or 'other')
   const effectiveOptDocType: Exclude<IdDocType, 'none'> = availableOptionalTypes.some(
     (o) => o.key === optDocType
   )
     ? optDocType
-    : availableOptionalTypes[0]?.key || 'pan';
+    : availableOptionalTypes[0]?.key || 'other';
+
+  const handleSelectStripDoc = (
+    docType: Exclude<IdDocType, 'none'>,
+    status: KycDocVisualStatus,
+    doc: KycDocumentItem | null
+  ) => {
+    setErrorMsg(null);
+    if (status !== 'missing' && doc && docType !== 'other') {
+      setInspectedDoc({ doc, status });
+      return;
+    }
+    if (status !== 'missing' && doc && docType === 'other' && !canAddMoreDocs) {
+      setInspectedDoc({ doc, status });
+      return;
+    }
+    if (!primaryDoc) {
+      setIdType(docType);
+      window.setTimeout(() => {
+        primaryFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 60);
+      return;
+    }
+    if (canAddMoreDocs && (docType === 'other' || !usedDocTypes.has(docType))) {
+      setShowAddOptional(true);
+      setOptDocType(docType);
+      setOptCustomLabel('');
+      setOptNumber('');
+      window.setTimeout(() => {
+        optionalFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 60);
+      return;
+    }
+    if (doc) {
+      setInspectedDoc({ doc, status });
+    }
+  };
+
+  useEffect(() => {
+    if (!requestedDocFocus) return;
+    const matched = kycDocs.find((d) => d.docType === requestedDocFocus.docType) || null;
+    if (matched) {
+      const liveStatus: KycDocVisualStatus =
+        isPermanentLocked || matched.lockState === 'permanent'
+          ? 'verified'
+          : privateUser.verificationStatus === 'rejected'
+          ? 'rejected'
+          : 'pending';
+      setInspectedDoc({ doc: matched, status: liveStatus });
+      return;
+    }
+    handleSelectStripDoc(requestedDocFocus.docType, 'missing', null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedDocFocus?.nonce]);
 
   const aadhaarCheck = validateAadhaarNumber(aadhaarInput);
   const optAadhaarCheck = validateAadhaarNumber(optNumber);
+  const primaryOtherMeta = getKycDocumentInputMeta(idType);
+  const primaryOtherCheck = validateKycDocumentNumber(idType, otherIdNumber);
+  const optDocMeta = getKycDocumentInputMeta(effectiveOptDocType);
+  const optDocCheck = validateKycDocumentNumber(effectiveOptDocType, optNumber);
 
   const showSuccess = (msg: string) => {
     setErrorMsg(null);
@@ -3110,8 +3321,8 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
     slot: 'primary_front' | 'primary_back' | 'opt_front' | 'opt_back',
     rawFile: File
   ) => {
-    if (isPermanentLocked) {
-      setErrorMsg('KYC is permanently locked after Admin approval.');
+    if (isPermanentLocked && slot.startsWith('primary')) {
+      setErrorMsg('Verified primary KYC document is permanently locked. You can still upload additional supporting documents below.');
       return;
     }
     setErrorMsg(null);
@@ -3202,25 +3413,37 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
         setErrorMsg(aadhaarCheck.error || 'Enter a valid 12-digit Aadhaar number.');
         return;
       }
-      if (!isRenderablePreview(draftFrontUrl) || !isRenderablePreview(draftBackUrl)) {
-        setErrorMsg('Please attach both Aadhaar Front and Back photos (≤ 50 KB) before submitting.');
+      if (!isRenderablePreview(draftFrontUrl)) {
+        setErrorMsg(
+          'Please attach your Aadhaar Front photo (≤ 50 KB) before submitting. Back photo is optional.'
+        );
         return;
       }
       maskedNum = aadhaarCheck.masked;
       lastFour = aadhaarCheck.lastFour;
     } else {
-      const cleaned = otherIdNumber.trim();
-      if (cleaned.length < 4) {
-        setErrorMsg(`Enter at least 4 characters of your ${getKycDocLabel(idType)} number.`);
+      if (!primaryOtherCheck.valid) {
+        setErrorMsg(
+          primaryOtherCheck.error || `Enter a valid ${getKycDocLabel(idType)} number.`
+        );
         return;
       }
-      maskedNum = maskGenericDocNumber(cleaned);
-      lastFour = cleaned.slice(-4).toUpperCase();
+      maskedNum = primaryOtherCheck.masked;
+      lastFour = primaryOtherCheck.lastFour;
     }
+
+    if (idType === 'other' && primaryCustomLabel.trim().length < 2) {
+      setErrorMsg('Please enter the document name (e.g., Ration Card, Electricity Bill, ITI Certificate).');
+      return;
+    }
+
+    const cleanPrimaryCustom = idType === 'other' ? primaryCustomLabel.trim().slice(0, 80) : undefined;
+    const primaryLabel = getKycDocLabel(idType, cleanPrimaryCustom);
 
     const newPrimary: KycDocumentItem = {
       id: `kyc_${idType}_${Date.now()}`,
       docType: idType,
+      customLabel: cleanPrimaryCustom,
       docNumberMasked: maskedNum,
       idLastFour: lastFour,
       frontFileId: draftFrontFileId || undefined,
@@ -3237,11 +3460,11 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
 
     askConfirm({
       tone: 'confirm',
-      title: `Lock & Submit ${getKycDocLabel(idType)} for KYC?`,
+      title: `Lock & Submit ${primaryLabel} for KYC?`,
       description:
         'Your primary document will enter Temporary Lock for Admin review. You can still delete and replace it anytime before Admin approves. Once approved, it locks permanently.',
       details: [
-        `Document: ${getKycDocLabel(idType)}`,
+        `Document: ${primaryLabel}`,
         `Number (Masked): ${maskedNum}`,
         'Lock Level: Temporary Lock (Deletable until Admin approval)',
       ],
@@ -3337,38 +3560,55 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
 
   const handleAddOptionalDoc = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!primaryDoc || isPermanentLocked) return;
+    if (!primaryDoc) return;
     setErrorMsg(null);
 
-    if (usedDocTypes.has(effectiveOptDocType)) {
+    if (kycDocs.length >= MAX_TOTAL_KYC_DOCS) {
+      setErrorMsg(`You can store up to ${MAX_TOTAL_KYC_DOCS} KYC documents in your vault.`);
+      return;
+    }
+
+    if (effectiveOptDocType !== 'other' && usedDocTypes.has(effectiveOptDocType)) {
       setErrorMsg(
         `${getKycDocLabel(effectiveOptDocType)} is already submitted. Duplicate document types are not allowed.`
       );
       return;
     }
 
-    let maskedNum = '';
-    let lastFour = '';
-    if (effectiveOptDocType === 'aadhaar') {
-      if (!optAadhaarCheck.valid) {
-        setErrorMsg(optAadhaarCheck.error || 'Enter a valid 12-digit Aadhaar number.');
-        return;
-      }
-      maskedNum = optAadhaarCheck.masked;
-      lastFour = optAadhaarCheck.lastFour;
-    } else {
-      const cleaned = optNumber.trim();
-      if (cleaned.length < 4) {
-        setErrorMsg(`Enter at least 4 characters of your ${getKycDocLabel(effectiveOptDocType)} number.`);
-        return;
-      }
-      maskedNum = maskGenericDocNumber(cleaned);
-      lastFour = cleaned.slice(-4).toUpperCase();
+    const cleanCustomLabel =
+      effectiveOptDocType === 'other' ? optCustomLabel.trim().slice(0, 80) : undefined;
+    if (effectiveOptDocType === 'other' && (!cleanCustomLabel || cleanCustomLabel.length < 2)) {
+      setErrorMsg(
+        'Please enter the document name (e.g., Ration Card, Electricity Bill, ITI Certificate).'
+      );
+      return;
+    }
+    if (
+      effectiveOptDocType === 'other' &&
+      cleanCustomLabel &&
+      kycDocs.some(
+        (d) =>
+          d.docType === 'other' &&
+          String(d.customLabel || '').trim().toLowerCase() === cleanCustomLabel.toLowerCase()
+      )
+    ) {
+      setErrorMsg(`"${cleanCustomLabel}" is already added. Enter a different document name.`);
+      return;
     }
 
+    const docLabel = getKycDocLabel(effectiveOptDocType, cleanCustomLabel);
+    if (!optDocCheck.valid) {
+      setErrorMsg(optDocCheck.error || `Enter a valid ${docLabel} number.`);
+      return;
+    }
+    const maskedNum = optDocCheck.masked;
+    const lastFour = optDocCheck.lastFour;
+
+    const nowIso = new Date().toISOString();
     const newOptional: KycDocumentItem = {
       id: `kyc_opt_${effectiveOptDocType}_${Date.now()}`,
       docType: effectiveOptDocType,
+      customLabel: cleanCustomLabel,
       docNumberMasked: maskedNum,
       idLastFour: lastFour,
       frontFileId: optFrontFileId || undefined,
@@ -3378,7 +3618,9 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
       note: optNote.trim() || undefined,
       isPrimary: false,
       lockState: 'temporary',
-      addedAt: new Date().toISOString(),
+      reviewPending: true,
+      addedAt: nowIso,
+      submittedAt: nowIso,
     };
 
     const rawOptAadhaarDigits =
@@ -3386,14 +3628,17 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
 
     askConfirm({
       tone: 'confirm',
-      title: `Add Optional ${getKycDocLabel(effectiveOptDocType)}?`,
-      description:
-        'This additional proof strengthens your verification trust score. It will be temporarily locked (deletable until Admin approves) and cannot be duplicated.',
+      title: `Add Additional Document: ${docLabel}?`,
+      description: isPermanentLocked
+        ? 'Your verified primary document stays locked & verified. This new supporting document will be sent to Admin as Pending for review.'
+        : 'This additional proof strengthens your verification trust score. It will be temporarily locked (deletable until Admin approves).',
       details: [
-        `Optional Proof: ${getKycDocLabel(effectiveOptDocType)}`,
+        `Document: ${docLabel}`,
         `Number (Masked): ${maskedNum}`,
+        ...(optFrontUrl ? ['Front Photo: Attached'] : []),
+        ...(optBackUrl ? ['Back Photo: Attached'] : []),
       ],
-      confirmLabel: 'Confirm & Add Optional Doc',
+      confirmLabel: 'Confirm & Add Document',
       onConfirm: async () => {
         setBusyAction(true);
         try {
@@ -3405,7 +3650,7 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
           if (onSaveKycDocuments) {
             await onSaveKycDocuments(nextDocs, {
               businessRegNote: businessRegNote.trim(),
-              markPending: privateUser.verificationStatus !== 'verified',
+              markPending: !isPermanentLocked,
               aadhaarHash,
               optFrontFile,
               optBackFile,
@@ -3427,6 +3672,7 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
             });
           }
           setOptNumber('');
+          setOptCustomLabel('');
           setOptNote('');
           setOptFrontUrl('');
           setOptFrontFileId('');
@@ -3435,9 +3681,9 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
           setOptBackFileId('');
           setOptBackFile(null);
           setShowAddOptional(false);
-          showSuccess(`${getKycDocLabel(effectiveOptDocType)} added as an optional KYC proof.`);
+          showSuccess(`${docLabel} added and sent for Admin review.`);
         } catch (err) {
-          setErrorMsg(err instanceof Error ? err.message : 'Unable to save optional document.');
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to save additional document.');
         } finally {
           setBusyAction(false);
         }
@@ -3446,14 +3692,15 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
   };
 
   const handleDeleteOptionalDoc = (doc: KycDocumentItem) => {
-    if (isPermanentLocked) return;
+    if (doc.lockState === 'permanent') return;
+    const docLabel = getKycDocLabel(doc.docType, doc.customLabel);
     askConfirm({
       tone: 'destructive',
-      title: `Delete Optional ${getKycDocLabel(doc.docType)}?`,
+      title: `Delete ${docLabel}?`,
       description:
-        'This removes the optional document from your KYC submission. You can add it again later before Admin approves.',
-      details: [`Document: ${getKycDocLabel(doc.docType)} (${doc.docNumberMasked})`],
-      confirmLabel: 'Delete Optional Doc',
+        'This removes the unapproved additional document from your KYC vault. Your primary document stays safe.',
+      details: [`Document: ${docLabel} (${doc.docNumberMasked})`],
+      confirmLabel: 'Delete Document',
       onConfirm: async () => {
         setBusyAction(true);
         try {
@@ -3461,12 +3708,12 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
           if (onSaveKycDocuments) {
             await onSaveKycDocuments(nextDocs, {
               businessRegNote: businessRegNote.trim(),
-              markPending: nextDocs.length > 0,
+              markPending: !isPermanentLocked && nextDocs.length > 0,
             });
           }
-          showSuccess(`Removed optional ${getKycDocLabel(doc.docType)}.`);
+          showSuccess(`Removed ${docLabel}.`);
         } catch (err) {
-          setErrorMsg(err instanceof Error ? err.message : 'Unable to remove optional document.');
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to remove additional document.');
         } finally {
           setBusyAction(false);
         }
@@ -3508,6 +3755,16 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
             <strong className="text-slate-800 dark:text-slate-100">PAN &amp; Identity Vault Only:</strong> PAN, Aadhaar, and trade documents are stored strictly here for KYC approval — completely separate from your Wallet &amp; Escrow balance.
           </span>
         </div>
+
+        <KycDocStatusStrip
+          compact
+          privateUser={privateUser}
+          activeDocType={
+            inspectedDoc?.doc.docType ||
+            (!primaryDoc ? idType : showAddOptional ? effectiveOptDocType : null)
+          }
+          onSelectDoc={(dt, st, d) => handleSelectStripDoc(dt, st, d)}
+        />
 
         {toast && (
           <div className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
@@ -3632,138 +3889,261 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
               )}
             </div>
 
-            {/* ==================== OPTIONAL ADDITIONAL DOCUMENTS (NO DUPLICATES) ==================== */}
+            {/* ==================== ADDITIONAL / EXTRA DOCUMENTS (ALWAYS AVAILABLE UP TO 10) ==================== */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 brand-text" />
-                    Optional Additional Documents ({optionalDocs.length})
+                    Additional Documents ({optionalDocs.length}/{MAX_TOTAL_KYC_DOCS - 1})
                   </div>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Primary document is locked. You can optionally add other unique document types (duplicates are blocked).
+                    Add PAN, Voter ID, Driving License, GST, Trade License, Udyam, Passport, Bank Doc, or any other custom document alongside your primary ID.
                   </p>
                 </div>
 
-                {!isPermanentLocked && availableOptionalTypes.length > 0 && (
+                {canAddMoreDocs && (
                   <button
                     type="button"
+                    data-testid="kyc-add-extra-doc-btn"
                     onClick={() => setShowAddOptional((v) => !v)}
                     className="btn-3d-surface min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5 brand-text" />
-                    {showAddOptional ? 'Cancel' : 'Add Optional Doc'}
+                    {showAddOptional ? 'Cancel' : 'Add Document'}
                   </button>
                 )}
               </div>
 
-              {/* Submitted Optional Docs List */}
+              {/* Submitted Additional Docs List */}
               {optionalDocs.length > 0 && (
                 <div className="space-y-2">
-                  {optionalDocs.map((doc) => (
-                    <div
-                      key={doc.id}
-                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 flex flex-wrap items-center justify-between gap-2.5"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                          <Lock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
-                          <span>{getKycDocLabel(doc.docType)}</span>
-                          <span className="font-mono font-normal text-slate-500">
-                            · {doc.docNumberMasked}
-                          </span>
+                  {optionalDocs.map((doc) => {
+                    const docLabel = getKycDocLabel(doc.docType, doc.customLabel);
+                    const isDocApproved = doc.lockState === 'permanent';
+                    return (
+                      <div
+                        key={doc.id}
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 flex flex-wrap items-center justify-between gap-2.5"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+                            {isDocApproved ? (
+                              <BadgeCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                            )}
+                            <span>{docLabel}</span>
+                            <span className="font-mono font-normal text-slate-500">
+                              · {doc.docNumberMasked}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {isDocApproved
+                              ? 'Permanently Locked · Verified'
+                              : 'Pending Admin Review · Editable/Deletable'}
+                            {doc.note ? ` · ${doc.note}` : ''}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-500">
-                          {isPermanentLocked
-                            ? 'Permanently Locked · Verified'
-                            : 'Temporarily Locked · Optional Proof'}
-                          {doc.note ? ` · ${doc.note}` : ''}
-                        </div>
+                        {!isDocApproved && (
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={() => handleDeleteOptionalDoc(doc)}
+                            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-900/70 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 shrink-0"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        )}
                       </div>
-                      {!isPermanentLocked && (
-                        <button
-                          type="button"
-                          disabled={busyAction}
-                          onClick={() => handleDeleteOptionalDoc(doc)}
-                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-900/70 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 shrink-0"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
               {/* Already-used types indicator */}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
-                <span className="font-semibold">Already Added (No Duplicates):</span>
-                {Array.from(usedDocTypes).map((dt) => (
-                  <span key={dt} className="font-mono text-slate-700 dark:text-slate-300">
-                    ✓ {getKycDocLabel(dt)}
+                <span className="font-semibold">Added ({kycDocs.length}/{MAX_TOTAL_KYC_DOCS}):</span>
+                {kycDocs.map((d) => (
+                  <span key={d.id} className="font-mono text-slate-700 dark:text-slate-300">
+                    ✓ {getKycDocLabel(d.docType, d.customLabel)}
                   </span>
                 ))}
               </div>
 
-              {/* Add Optional Document Form */}
-              {showAddOptional && !isPermanentLocked && availableOptionalTypes.length > 0 && (
+              {/* Add Additional Document Form */}
+              {showAddOptional && canAddMoreDocs && (
                 <form
+                  ref={optionalFormRef}
                   onSubmit={handleAddOptionalDoc}
-                  data-dock-label="Optional KYC"
+                  data-dock-label="Additional KYC"
                   className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3"
                 >
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                        Select Unused Document Type *
+                        Select Document Type *
                       </label>
                       <select
                         value={effectiveOptDocType}
                         onChange={(e) => {
                           setOptDocType(e.target.value as Exclude<IdDocType, 'none'>);
+                          setOptCustomLabel('');
                           setOptNumber('');
                           setErrorMsg(null);
                         }}
                         className="w-full min-h-[42px] px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                       >
                         {KYC_DOC_OPTIONS.map((opt) => {
-                          const alreadyUsed = usedDocTypes.has(opt.key);
+                          const alreadyUsed = opt.key !== 'other' && usedDocTypes.has(opt.key);
                           return (
                             <option key={opt.key} value={opt.key} disabled={alreadyUsed}>
-                              {opt.shortLabel} {alreadyUsed ? '(Already Added — Blocked)' : ''}
+                              {opt.label.split(' (')[0]}
+                              {opt.key === 'other'
+                                ? ' — Custom Name'
+                                : alreadyUsed
+                                ? ' (Already Added)'
+                                : ''}
                             </option>
                           );
                         })}
                       </select>
                     </div>
 
+                    {effectiveOptDocType === 'other' ? (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                          Document Name *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={2}
+                          maxLength={80}
+                          value={optCustomLabel}
+                          onChange={(e) => setOptCustomLabel(e.target.value)}
+                          placeholder="e.g., Ration Card, Electricity Bill, ITI Certificate"
+                          className="w-full min-h-[42px] px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        />
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
+                            {effectiveOptDocType === 'aadhaar'
+                              ? '12-Digit Aadhaar Number *'
+                              : `${getKycDocLabel(effectiveOptDocType)} Number *`}
+                          </label>
+                          <span
+                            className={`text-[11px] font-mono tabular-nums font-semibold shrink-0 ${
+                              optDocCheck.valid
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {optDocCheck.targetLength
+                              ? `${optDocCheck.enteredLength}/${optDocCheck.targetLength}`
+                              : optDocMeta.targetLengthLabel}
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          required
+                          inputMode={optDocMeta.inputMode}
+                          autoCapitalize="characters"
+                          maxLength={optDocMeta.maxLength}
+                          value={optNumber}
+                          onChange={(e) => {
+                            setOptNumber(
+                              formatKycDocumentInput(effectiveOptDocType, e.target.value)
+                            );
+                            setErrorMsg(null);
+                          }}
+                          placeholder={optDocMeta.placeholder}
+                          className={`w-full min-h-[42px] px-3 py-2 text-xs font-mono tracking-wider tabular-nums rounded-xl border bg-white dark:bg-slate-950 ${
+                            optNumber.length > 0 && !optDocCheck.valid
+                              ? 'border-red-400 dark:border-red-700'
+                              : optDocCheck.valid
+                              ? 'border-emerald-400 dark:border-emerald-700'
+                              : 'border-slate-200 dark:border-slate-700'
+                          }`}
+                        />
+                        {optNumber.length > 0 && !optDocCheck.valid ? (
+                          <p className="text-[11px] text-red-600 dark:text-red-400 mt-1 flex items-center gap-1">
+                            <AlertCircle className="w-3 h-3 shrink-0" />
+                            <span>{optDocCheck.error}</span>
+                          </p>
+                        ) : optDocCheck.valid ? (
+                          <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1 flex items-center gap-1">
+                            <CheckCircle2 className="w-3 h-3 shrink-0" />
+                            <span>
+                              Valid {getKycDocLabel(effectiveOptDocType)} · Masked as{' '}
+                              <span className="font-mono font-bold">{optDocCheck.masked}</span>
+                            </span>
+                          </p>
+                        ) : (
+                          <p className="text-[10px] text-slate-400 mt-1">{optDocMeta.helperHint}</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {effectiveOptDocType === 'other' && (
                     <div>
-                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                        {effectiveOptDocType === 'aadhaar'
-                          ? '12-Digit Aadhaar Number *'
-                          : `${getKycDocLabel(effectiveOptDocType)} Number *`}
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                          Document / Certificate Number *
+                        </label>
+                        <span
+                          className={`text-[11px] font-mono tabular-nums font-semibold ${
+                            optDocCheck.valid
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {optDocCheck.enteredLength > 0
+                            ? `${optDocCheck.enteredLength} chars`
+                            : optDocMeta.targetLengthLabel}
+                        </span>
+                      </div>
                       <input
                         type="text"
                         required
-                        maxLength={effectiveOptDocType === 'aadhaar' ? 14 : 24}
+                        autoCapitalize="characters"
+                        maxLength={optDocMeta.maxLength}
                         value={optNumber}
-                        onChange={(e) =>
-                          setOptNumber(
-                            effectiveOptDocType === 'aadhaar'
-                              ? formatAadhaarInput(e.target.value)
-                              : e.target.value
-                          )
-                        }
-                        placeholder={
-                          KYC_DOC_OPTIONS.find((o) => o.key === effectiveOptDocType)?.placeholder ||
-                          'Enter ID number'
-                        }
-                        className="w-full min-h-[42px] px-3 py-2 text-xs font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        onChange={(e) => {
+                          setOptNumber(formatKycDocumentInput('other', e.target.value));
+                          setErrorMsg(null);
+                        }}
+                        placeholder={optDocMeta.placeholder}
+                        className={`w-full min-h-[42px] px-3 py-2 text-xs font-mono tracking-wider rounded-xl border bg-white dark:bg-slate-950 ${
+                          optNumber.length > 0 && !optDocCheck.valid
+                            ? 'border-red-400 dark:border-red-700'
+                            : optDocCheck.valid
+                            ? 'border-emerald-400 dark:border-emerald-700'
+                            : 'border-slate-200 dark:border-slate-700'
+                        }`}
                       />
+                      {optNumber.length > 0 && !optDocCheck.valid ? (
+                        <p className="text-[11px] text-red-600 dark:text-red-400 mt-1 flex items-center gap-1">
+                          <AlertCircle className="w-3 h-3 shrink-0" />
+                          <span>{optDocCheck.error}</span>
+                        </p>
+                      ) : optDocCheck.valid ? (
+                        <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1 flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                          <span>
+                            Valid number · Masked as{' '}
+                            <span className="font-mono font-bold">{optDocCheck.masked}</span>
+                          </span>
+                        </p>
+                      ) : (
+                        <p className="text-[10px] text-slate-400 mt-1">{optDocMeta.helperHint}</p>
+                      )}
                     </div>
-                  </div>
+                  )}
 
                   {/* Optional Front/Back upload */}
                   <div className="flex flex-wrap items-center gap-2">
@@ -3814,17 +4194,19 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
                     maxLength={120}
                     value={optNote}
                     onChange={(e) => setOptNote(e.target.value)}
-                    placeholder="Optional note (e.g., Shop GST / Trade registration)"
+                    placeholder="Optional note (e.g., Shop GST / Issuing authority / expiry year)"
                     className="w-full min-h-[40px] px-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
 
                   <button
                     type="submit"
-                    disabled={busyAction}
+                    disabled={busyAction || Boolean(uploadingSlot)}
                     className="brand-btn min-h-[42px] px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
                     <Save className="w-3.5 h-3.5" />
-                    {busyAction ? 'Saving...' : `Lock & Add ${getKycDocLabel(effectiveOptDocType)}`}
+                    {busyAction
+                      ? 'Saving...'
+                      : `Add ${getKycDocLabel(effectiveOptDocType, optCustomLabel)}`}
                   </button>
                 </form>
               )}
@@ -3832,10 +4214,15 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
           </div>
         ) : (
           /* ==================== CASE B: NO PRIMARY DOCUMENT YET (SUBMIT 1 PRIMARY DOC) ==================== */
-          <form onSubmit={handleSubmitPrimaryDoc} data-dock-label="Primary KYC" className="space-y-4">
+          <form
+            ref={primaryFormRef}
+            onSubmit={handleSubmitPrimaryDoc}
+            data-dock-label="Primary KYC"
+            className="space-y-4"
+          >
             <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/25 p-3.5 text-xs text-blue-900 dark:text-blue-200 leading-relaxed">
-              <strong>Step 1 — Submit 1 Primary Document:</strong> Choose any 1 valid ID below. Once saved, it enters{' '}
-              <strong>Temporary Lock</strong> (deletable until Admin approves) and unlocks optional extra documents.
+              <strong>Step 1 — Submit 1 Primary Document:</strong> Choose Aadhaar or any other valid ID below. Once saved, it enters{' '}
+              <strong>Temporary Lock</strong> (deletable until Admin approves) and you can add up to {MAX_TOTAL_KYC_DOCS - 1} extra documents anytime.
             </div>
 
             <div>
@@ -3846,6 +4233,8 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
                 value={idType}
                 onChange={(e) => {
                   setIdType(e.target.value as Exclude<IdDocType, 'none'>);
+                  setPrimaryCustomLabel('');
+                  setOtherIdNumber('');
                   setErrorMsg(null);
                 }}
                 className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
@@ -3857,6 +4246,24 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
                 ))}
               </select>
             </div>
+
+            {idType === 'other' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Document Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={80}
+                  value={primaryCustomLabel}
+                  onChange={(e) => setPrimaryCustomLabel(e.target.value)}
+                  placeholder="e.g., Ration Card, Electricity Bill, ITI Certificate"
+                  className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+            )}
 
             {idType === 'aadhaar' ? (
               <div>
@@ -3906,27 +4313,68 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
               </div>
             ) : (
               <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  {getKycDocLabel(idType)} Number *
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                    {getKycDocLabel(idType, primaryCustomLabel)} Number *
+                  </label>
+                  <span
+                    className={`text-[11px] font-mono tabular-nums font-semibold ${
+                      primaryOtherCheck.valid
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {primaryOtherCheck.targetLength
+                      ? `${primaryOtherCheck.enteredLength}/${primaryOtherCheck.targetLength}`
+                      : `${primaryOtherCheck.enteredLength} · ${primaryOtherMeta.targetLengthLabel}`}
+                  </span>
+                </div>
                 <input
                   type="text"
                   required
-                  minLength={4}
-                  maxLength={24}
+                  inputMode={primaryOtherMeta.inputMode}
+                  autoCapitalize="characters"
+                  maxLength={primaryOtherMeta.maxLength}
                   value={otherIdNumber}
-                  onChange={(e) => setOtherIdNumber(e.target.value)}
-                  placeholder={KYC_DOC_OPTIONS.find((o) => o.key === idType)?.placeholder || 'Enter ID number'}
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  onChange={(e) => {
+                    setOtherIdNumber(formatKycDocumentInput(idType, e.target.value));
+                    setErrorMsg(null);
+                  }}
+                  placeholder={primaryOtherMeta.placeholder}
+                  className={`w-full min-h-[44px] px-3 py-2 text-sm font-mono tracking-wider tabular-nums rounded-xl border bg-white dark:bg-slate-950 ${
+                    otherIdNumber.length > 0 && !primaryOtherCheck.valid
+                      ? 'border-red-400 dark:border-red-700'
+                      : primaryOtherCheck.valid
+                      ? 'border-emerald-400 dark:border-emerald-700'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
                 />
+                {otherIdNumber.length > 0 && !primaryOtherCheck.valid ? (
+                  <p className="text-[11px] text-red-600 dark:text-red-400 mt-1 flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3 shrink-0" />
+                    <span>{primaryOtherCheck.error}</span>
+                  </p>
+                ) : primaryOtherCheck.valid ? (
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1 flex items-center gap-1">
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    <span>
+                      Valid {getKycDocLabel(idType, primaryCustomLabel)} · Masked as{' '}
+                      <span className="font-mono font-bold">{primaryOtherCheck.masked}</span>
+                    </span>
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-400 mt-1">{primaryOtherMeta.helperHint}</p>
+                )}
               </div>
             )}
 
             {/* Front & Back Document Photos */}
             <div className="space-y-2">
               <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                {getKycDocLabel(idType)} Photos (Front &amp; Back · Auto ≤ 50 KB){' '}
-                {idType === 'aadhaar' ? '*' : '(Optional)'}
+                {getKycDocLabel(idType)} Photos{' '}
+                {idType === 'aadhaar'
+                  ? '(Front Required · Back Optional · Auto ≤ 50 KB) *'
+                  : '(Front & Back · Auto ≤ 50 KB) (Optional)'}
               </span>
 
               <input
@@ -3956,7 +4404,7 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
                 {[
                   {
                     slot: 'primary_front' as const,
-                    title: 'Front Side',
+                    title: idType === 'aadhaar' ? 'Front Side (Required *)' : 'Front Side',
                     url: draftFrontUrl,
                     ref: frontInputRef,
                     clear: () => {
@@ -3966,7 +4414,7 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
                   },
                   {
                     slot: 'primary_back' as const,
-                    title: 'Back Side',
+                    title: 'Back Side (Optional)',
                     url: draftBackUrl,
                     ref: backInputRef,
                     clear: () => {
@@ -4172,6 +4620,142 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
           </div>
         ) : null}
       </div>
+
+      {/* Submitted KYC Document Details Viewer Modal (opened by tapping Verified / Pending / Rejected icon) */}
+      {inspectedDoc && (
+        <OverlayPortal>
+          <div
+            onClick={() => setInspectedDoc(null)}
+            className={`fixed inset-0 ${OVERLAY_Z.modal} bg-slate-950/70 backdrop-blur-xs p-4 flex items-center justify-center`}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Submitted KYC Document Details"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
+            >
+              <div
+                className={`px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-start justify-between gap-3 ${
+                  inspectedDoc.status === 'verified'
+                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30'
+                    : inspectedDoc.status === 'rejected'
+                    ? 'bg-rose-50/70 dark:bg-rose-950/30'
+                    : 'bg-amber-50/70 dark:bg-amber-950/30'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {inspectedDoc.status === 'verified' ? (
+                    <BadgeCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : inspectedDoc.status === 'rejected' ? (
+                    <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
+                  ) : (
+                    <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                      {getKycDocLabel(inspectedDoc.doc.docType, inspectedDoc.doc.customLabel)}
+                    </div>
+                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      {inspectedDoc.status === 'verified'
+                        ? 'Approved & Verified by Admin'
+                        : inspectedDoc.status === 'rejected'
+                        ? 'Rejected — Needs Resubmission'
+                        : 'Submitted · Pending Admin Review'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectedDoc(null)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-white/70 dark:hover:bg-slate-800 shrink-0"
+                  aria-label="Close document details"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3 text-xs">
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Document Number</span>
+                    <span className="font-mono font-bold text-slate-900 dark:text-white">
+                      {inspectedDoc.doc.docNumberMasked}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Submission Role</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {inspectedDoc.doc.isPrimary ? 'Primary Identity Proof' : 'Supporting Optional Proof'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Submitted On</span>
+                    <span className="text-slate-700 dark:text-slate-300">
+                      {inspectedDoc.doc.addedAt
+                        ? new Date(inspectedDoc.doc.addedAt).toLocaleDateString('en-IN', {
+                            day: 'numeric',
+                            month: 'short',
+                            year: 'numeric',
+                          })
+                        : 'Saved'}
+                    </span>
+                  </div>
+                  {inspectedDoc.doc.note && (
+                    <div className="pt-1 border-t border-slate-200/70 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                      Note: <span className="font-medium">{inspectedDoc.doc.note}</span>
+                    </div>
+                  )}
+                </div>
+
+                {privateUser.verificationStatus === 'rejected' && privateUser.verificationNote && (
+                  <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-3 text-rose-700 dark:text-rose-300">
+                    Admin Feedback: {privateUser.verificationNote}
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-3 py-2.5 text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-2">
+                  <Lock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>
+                    {inspectedDoc.doc.frontFileId || inspectedDoc.doc.frontUrl
+                      ? 'Document scan is safely encrypted & attached in the Admin Verification Vault.'
+                      : 'Document number recorded for verification (no image attachment uploaded).'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="px-5 pb-5 flex items-center gap-2.5">
+                {inspectedDoc.doc.lockState !== 'permanent' && (
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => {
+                      const docToRemove = inspectedDoc.doc;
+                      setInspectedDoc(null);
+                      if (docToRemove.isPrimary || primaryDoc?.id === docToRemove.id) {
+                        handleDeletePrimaryDoc();
+                      } else {
+                        handleDeleteOptionalDoc(docToRemove);
+                      }
+                    }}
+                    className="flex-1 min-h-[40px] px-3 py-2 rounded-xl border border-red-200 dark:border-red-900/70 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete &amp; Replace
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setInspectedDoc(null)}
+                  className="flex-1 min-h-[40px] px-4 py-2 rounded-xl brand-btn text-xs font-semibold"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </OverlayPortal>
+      )}
     </div>
   );
 };

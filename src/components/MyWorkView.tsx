@@ -71,6 +71,7 @@ interface MyWorkViewProps {
   reviews: Review[];
   profiles: PublicProfile[];
   availableBalance: number;
+  enableJobFees?: boolean;
   offlineDrafts: JobDraft[];
   onRequireAuth: () => void;
   onConfirmHire: (job: Job, app: Application) => Promise<void>;
@@ -310,6 +311,7 @@ export const MyWorkView: React.FC<MyWorkViewProps> = ({
   reviews,
   profiles,
   availableBalance,
+  enableJobFees = true,
   offlineDrafts,
   onRequireAuth,
   onConfirmHire,
@@ -533,7 +535,7 @@ export const MyWorkView: React.FC<MyWorkViewProps> = ({
   );
 
   const handleHireClick = async (job: Job, app: Application) => {
-    if (job.escrowStatus !== 'funded' && availableBalance < job.payAmount) {
+    if (enableJobFees && job.escrowStatus !== 'funded' && availableBalance < job.payAmount) {
       onOpenTopUp();
       return;
     }
@@ -711,8 +713,8 @@ export const MyWorkView: React.FC<MyWorkViewProps> = ({
                   {
                     key: 'active',
                     label: isHi
-                      ? `सक्रिय शिफ्ट (${activeShiftJobs.length})`
-                      : `Active Shifts (${activeShiftJobs.length})`,
+                      ? `मंज़ूर / सक्रिय (${activeShiftJobs.length})`
+                      : `Approved & Active (${activeShiftJobs.length})`,
                   },
                   {
                     key: 'completed',
@@ -1332,8 +1334,25 @@ export const MyWorkView: React.FC<MyWorkViewProps> = ({
                                     )}
                                     <span className="text-xs font-normal text-slate-500">
                                       · ETA {app.eta} ·{' '}
-                                      <span className="capitalize font-medium text-slate-700 dark:text-slate-300">
-                                        {app.status}
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold capitalize ${
+                                          app.status === 'accepted' || app.status === 'completed'
+                                            ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
+                                            : app.status === 'pending'
+                                            ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                        }`}
+                                      >
+                                        {(app.status === 'accepted' || app.status === 'completed') && (
+                                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                        )}
+                                        {app.status === 'accepted'
+                                          ? isHi ? 'मंज़ूर' : 'Approved'
+                                          : app.status === 'completed'
+                                          ? isHi ? 'पूरा हुआ' : 'Completed'
+                                          : app.status === 'pending'
+                                          ? isHi ? 'पेंडिंग' : 'Pending'
+                                          : app.status}
                                       </span>
                                     </span>
                                   </div>
@@ -1534,12 +1553,12 @@ export const MyWorkView: React.FC<MyWorkViewProps> = ({
                   {
                     key: 'active_shifts',
                     title: isHi
-                      ? `3 · असाइन व सक्रिय शिफ्ट (${activeShiftJobs.filter((j) => j.status === 'assigned' || j.status === 'in_progress').length})`
-                      : `3 · Assigned & Active Shifts (${activeShiftJobs.filter((j) => j.status === 'assigned' || j.status === 'in_progress').length})`,
+                      ? `3 · मंज़ूर व सक्रिय शिफ्ट (${activeShiftJobs.filter((j) => j.status === 'assigned' || j.status === 'in_progress').length})`
+                      : `3 · Approved & Active Shifts (${activeShiftJobs.filter((j) => j.status === 'assigned' || j.status === 'in_progress').length})`,
                     subtitle: isHi
-                      ? 'हायर किए गए वर्कर की चल रही और चेक-इन शिफ्ट।'
-                      : 'Hired shifts in progress or awaiting arrival check-in.',
-                    badgeTone: 'text-indigo-700 dark:text-indigo-400',
+                      ? 'मंज़ूर किए गए वर्कर की चल रही और चेक-इन शिफ्ट।'
+                      : 'Approved & hired shifts in progress or awaiting arrival check-in.',
+                    badgeTone: 'text-emerald-700 dark:text-emerald-400',
                     list: activeShiftJobs.filter(
                       (j) =>
                         j.status === 'assigned' ||

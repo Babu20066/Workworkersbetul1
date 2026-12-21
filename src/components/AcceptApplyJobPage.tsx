@@ -1025,6 +1025,12 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
                       setOtpInput(next);
                       setOtpError(null);
                     }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && otpInput.length === 4 && !submitting) {
+                        e.preventDefault();
+                        void executeConfirmedApply();
+                      }
+                    }}
                     placeholder="• • • •"
                     className="w-full max-w-[220px] mx-auto block text-center font-mono tabular-nums text-2xl font-extrabold tracking-[0.35em] px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-blue-200 dark:border-blue-800 text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
                   />

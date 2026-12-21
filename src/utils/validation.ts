@@ -238,3 +238,330 @@ export function validateAadhaarNumber(raw: string): {
     lastFour,
   };
 }
+
+export type ValidatableKycDocType =
+  | 'aadhaar'
+  | 'pan'
+  | 'voter_id'
+  | 'driving_license'
+  | 'passport'
+  | 'gst'
+  | 'trade_license'
+  | 'udyam'
+  | 'bank_passbook'
+  | 'other';
+
+export interface KycDocInputMeta {
+  maxLength: number;
+  targetLengthLabel: string;
+  inputMode: 'numeric' | 'text';
+  placeholder: string;
+  helperHint: string;
+}
+
+export interface KycDocValidationResult {
+  valid: boolean;
+  normalized: string;
+  formatted: string;
+  masked: string;
+  lastFour: string;
+  enteredLength: number;
+  targetLength?: number;
+  error?: string;
+}
+
+export function getKycDocumentInputMeta(docType: ValidatableKycDocType): KycDocInputMeta {
+  switch (docType) {
+    case 'aadhaar':
+      return {
+        maxLength: 14,
+        targetLengthLabel: '12 digits',
+        inputMode: 'numeric',
+        placeholder: '1234 5678 9012',
+        helperHint: '12 digits (starts 2–9, checksum verified)',
+      };
+    case 'pan':
+      return {
+        maxLength: 10,
+        targetLengthLabel: '10 chars',
+        inputMode: 'text',
+        placeholder: 'ABCDE1234F',
+        helperHint: '5 letters + 4 digits + 1 letter',
+      };
+    case 'voter_id':
+      return {
+        maxLength: 10,
+        targetLengthLabel: '10 chars',
+        inputMode: 'text',
+        placeholder: 'ABC1234567',
+        helperHint: '3 letters + 7 digits (EPIC)',
+      };
+    case 'driving_license':
+      return {
+        maxLength: 17,
+        targetLengthLabel: '15–16 chars',
+        inputMode: 'text',
+        placeholder: 'MP09 20200012345',
+        helperHint: '2-letter state + 2-digit RTO + 11–12 digits',
+      };
+    case 'gst':
+      return {
+        maxLength: 15,
+        targetLengthLabel: '15 chars',
+        inputMode: 'text',
+        placeholder: '23ABCDE1234F1Z5',
+        helperHint: '2-digit state (01–38) + PAN + entity + Z + check',
+      };
+    case 'udyam':
+      return {
+        maxLength: 19,
+        targetLengthLabel: '16 chars',
+        inputMode: 'text',
+        placeholder: 'UDYAM-MP-00-0012345',
+        helperHint: 'Format: UDYAM-XX-00-0000000',
+      };
+    case 'passport':
+      return {
+        maxLength: 8,
+        targetLengthLabel: '8 chars',
+        inputMode: 'text',
+        placeholder: 'M4829102',
+        helperHint: '1 letter + 7 digits',
+      };
+    case 'trade_license':
+      return {
+        maxLength: 20,
+        targetLengthLabel: '5–20 chars',
+        inputMode: 'text',
+        placeholder: 'TL-4829',
+        helperHint: 'Letters/digits (min 5 chars, at least 2 digits)',
+      };
+    case 'bank_passbook':
+      return {
+        maxLength: 18,
+        targetLengthLabel: '9–18 digits / IFSC',
+        inputMode: 'text',
+        placeholder: 'Account No. or SBIN0001234',
+        helperHint: '9–18 digit A/C number OR 11-char IFSC code',
+      };
+    case 'other':
+    default:
+      return {
+        maxLength: 24,
+        targetLengthLabel: '4–24 chars',
+        inputMode: 'text',
+        placeholder: 'RC-982341 / Ref No.',
+        helperHint: '4–24 letters/digits (no repeated junk)',
+      };
+  }
+}
+
+export function formatKycDocumentInput(docType: ValidatableKycDocType, raw: string): string {
+  const input = String(raw || '');
+  switch (docType) {
+    case 'aadhaar':
+      return formatAadhaarInput(input);
+    case 'pan':
+    case 'voter_id':
+      return input.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+    case 'gst':
+      return input.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
+    case 'passport':
+      return input.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    case 'driving_license': {
+      const clean = input.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+      if (clean.length <= 4) return clean;
+      return `${clean.slice(0, 4)} ${clean.slice(4)}`;
+    }
+    case 'udyam': {
+      let clean = input.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      // Allow users to type either the full "UDYAMMP..." or just "MP00..."
+      if (clean.length > 0 && !'UDYAM'.startsWith(clean) && !clean.startsWith('UDYAM')) {
+        clean = `UDYAM${clean}`;
+      }
+      clean = clean.slice(0, 16);
+      const p1 = clean.slice(0, 5);
+      const p2 = clean.slice(5, 7);
+      const p3 = clean.slice(7, 9);
+      const p4 = clean.slice(9, 16);
+      return [p1, p2, p3, p4].filter(Boolean).join('-');
+    }
+    case 'trade_license':
+      return input.toUpperCase().replace(/[^A-Z0-9/-]/g, '').slice(0, 20);
+    case 'bank_passbook':
+      return input.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 18);
+    case 'other':
+    default:
+      return input.toUpperCase().replace(/[^A-Z0-9/\- ]/g, '').replace(/\s+/g, ' ').slice(0, 24);
+  }
+}
+
+export function maskKycDocumentNumber(docType: ValidatableKycDocType, raw: string): string {
+  if (docType === 'aadhaar') return maskAadhaarNumber(raw);
+  const clean = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (clean.length <= 4) return clean || '••••';
+  return `${'•'.repeat(Math.min(8, clean.length - 4))}${clean.slice(-4)}`;
+}
+
+export function validateKycDocumentNumber(
+  docType: ValidatableKycDocType,
+  raw: string
+): KycDocValidationResult {
+  if (docType === 'aadhaar') {
+    const res = validateAadhaarNumber(raw);
+    return {
+      valid: res.valid,
+      normalized: res.digits12,
+      formatted: res.formatted,
+      masked: res.masked,
+      lastFour: res.lastFour,
+      enteredLength: res.digits12.length,
+      targetLength: 12,
+      error: res.error,
+    };
+  }
+
+  const formatted = formatKycDocumentInput(docType, raw);
+  const compact = formatted.replace(/[\s\-/]/g, '').toUpperCase();
+  const lastFour = compact.slice(-4);
+  const masked = maskKycDocumentNumber(docType, compact);
+
+  switch (docType) {
+    case 'pan': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, targetLength: 10, error: 'Enter your 10-character PAN number.' };
+      }
+      if (compact.length !== 10) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 10, error: `PAN must be exactly 10 characters (${compact.length}/10 entered).` };
+      }
+      if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 10, error: 'Invalid PAN format. Use 5 letters + 4 digits + 1 letter (e.g., ABCDE1234F).' };
+      }
+      return { valid: true, normalized: compact, formatted, masked, lastFour, enteredLength: 10, targetLength: 10 };
+    }
+
+    case 'voter_id': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, targetLength: 10, error: 'Enter your 10-character Voter ID (EPIC) number.' };
+      }
+      if (compact.length !== 10) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 10, error: `Voter ID must be exactly 10 characters (${compact.length}/10 entered).` };
+      }
+      if (!/^[A-Z]{3}[0-9]{7}$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 10, error: 'Invalid Voter ID format. Use 3 letters + 7 digits (e.g., ABC1234567).' };
+      }
+      return { valid: true, normalized: compact, formatted, masked, lastFour, enteredLength: 10, targetLength: 10 };
+    }
+
+    case 'driving_license': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, targetLength: 15, error: 'Enter your Driving License number.' };
+      }
+      if (compact.length < 15 || compact.length > 16) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 15, error: `Driving License must be 15–16 characters (${compact.length}/15 entered).` };
+      }
+      if (!/^[A-Z]{2}[0-9]{2}[0-9A-Z]{11,12}$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 15, error: 'Invalid DL format. Start with 2-letter state + 2-digit RTO (e.g., MP09 20200012345).' };
+      }
+      return { valid: true, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 15 };
+    }
+
+    case 'gst': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, targetLength: 15, error: 'Enter your 15-character GSTIN.' };
+      }
+      if (compact.length !== 15) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 15, error: `GSTIN must be exactly 15 characters (${compact.length}/15 entered).` };
+      }
+      const stateNum = Number(compact.slice(0, 2));
+      if (!Number.isInteger(stateNum) || stateNum < 1 || stateNum > 38) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: 15, targetLength: 15, error: 'GSTIN state code (first 2 digits) must be between 01 and 38.' };
+      }
+      if (!/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: 15, targetLength: 15, error: 'Invalid GSTIN format (e.g., 23ABCDE1234F1Z5 — 14th character must be Z).' };
+      }
+      return { valid: true, normalized: compact, formatted, masked, lastFour, enteredLength: 15, targetLength: 15 };
+    }
+
+    case 'udyam': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, targetLength: 16, error: 'Enter your Udyam registration number.' };
+      }
+      if (compact.length !== 16) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 16, error: `Udyam number must follow UDYAM-XX-00-0000000 (${compact.length}/16 chars entered).` };
+      }
+      if (!/^UDYAM-[A-Z]{2}-\d{2}-\d{7}$/.test(formatted)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 16, error: 'Invalid Udyam format. Use UDYAM-XX-00-0000000 (e.g., UDYAM-MP-00-0012345).' };
+      }
+      return { valid: true, normalized: formatted, formatted, masked, lastFour, enteredLength: 16, targetLength: 16 };
+    }
+
+    case 'passport': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, targetLength: 8, error: 'Enter your 8-character Indian Passport number.' };
+      }
+      if (compact.length !== 8) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 8, error: `Passport number must be exactly 8 characters (${compact.length}/8 entered).` };
+      }
+      if (!/^[A-Z][0-9]{7}$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: 8, targetLength: 8, error: 'Invalid Passport format. Use 1 letter + 7 digits (e.g., M4829102).' };
+      }
+      return { valid: true, normalized: compact, formatted, masked, lastFour, enteredLength: 8, targetLength: 8 };
+    }
+
+    case 'trade_license': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, targetLength: 5, error: 'Enter your Trade License number.' };
+      }
+      if (compact.length < 5 || compact.length > 20) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, error: `Trade License must be 5–20 characters (${compact.length} entered).` };
+      }
+      const digitCount = (compact.match(/\d/g) || []).length;
+      if (digitCount < 2 || /^([A-Z0-9])\1+$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, error: 'Enter a valid Trade License number (include at least 2 digits, e.g., TL-4829).' };
+      }
+      return { valid: true, normalized: formatted.trim(), formatted: formatted.trim(), masked, lastFour, enteredLength: compact.length };
+    }
+
+    case 'bank_passbook': {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, error: 'Enter a 9–18 digit Bank Account No. or 11-char IFSC code.' };
+      }
+      const isDigitsOnly = /^\d+$/.test(compact);
+      if (isDigitsOnly) {
+        if (compact.length < 9 || compact.length > 18) {
+          return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 12, error: `Bank Account number must be 9–18 digits (${compact.length} entered).` };
+        }
+        if (/^(\d)\1+$/.test(compact)) {
+          return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, error: 'Please enter a valid Bank Account number (repeated digits not allowed).' };
+        }
+        return { valid: true, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length };
+      }
+      // Otherwise validate strictly as 11-char Indian IFSC code
+      if (compact.length !== 11) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, targetLength: 11, error: `Enter 9–18 digits (Account No.) OR 11-char IFSC (${compact.length}/11 entered).` };
+      }
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: 11, targetLength: 11, error: 'Invalid IFSC format. Use 4 letters + 0 + 6 chars (e.g., SBIN0001234).' };
+      }
+      return { valid: true, normalized: compact, formatted, masked, lastFour, enteredLength: 11, targetLength: 11 };
+    }
+
+    case 'other':
+    default: {
+      if (!compact) {
+        return { valid: false, normalized: '', formatted: '', masked: '', lastFour: '', enteredLength: 0, error: 'Enter the document / certificate number.' };
+      }
+      if (compact.length < 4 || compact.length > 24) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, error: `Document number must be 4–24 characters (${compact.length} entered).` };
+      }
+      if (/^([A-Z0-9])\1+$/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, error: 'Please enter a valid document number (repeated characters not allowed).' };
+      }
+      if (!/\d/.test(compact)) {
+        return { valid: false, normalized: compact, formatted, masked, lastFour, enteredLength: compact.length, error: 'Document number must include at least 1 digit.' };
+      }
+      return { valid: true, normalized: formatted.trim(), formatted: formatted.trim(), masked, lastFour, enteredLength: compact.length };
+    }
+  }
+}

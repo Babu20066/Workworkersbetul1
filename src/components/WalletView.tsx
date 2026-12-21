@@ -2001,20 +2001,29 @@ export const WalletView: React.FC<WalletViewProps> = ({
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-4 py-3 text-xs text-slate-600 dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-start gap-2 min-w-0">
           <Info className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
-          <span>
-            <strong className="text-slate-900 dark:text-white">
-              Job Acceptance Fee ({commerceConfig.jobAcceptanceFeePercent}%):
-            </strong>{' '}
-            When an employer confirms your hire,{' '}
-            <span className="font-mono font-semibold text-slate-900 dark:text-white">
-              {commerceConfig.jobAcceptanceFeePercent}%
-            </span>{' '}
-            of the job price (e.g.{' '}
-            <span className="font-mono font-semibold">
-              {formatINR(Math.round(((100 * commerceConfig.jobAcceptanceFeePercent) / 100) * 100) / 100)}
-            </span>{' '}
-            on ₹100) is deducted from Available Balance.
-          </span>
+          {commerceConfig.enableJobFees === false ? (
+            <span>
+              <strong className="text-emerald-700 dark:text-emerald-400">
+                Job Charges OFF (Free Hiring &amp; Applying):
+              </strong>{' '}
+              Admin has waived job acceptance fees &amp; escrow balance locks — workers can apply and employers can approve with ₹0 Wallet balance.
+            </span>
+          ) : (
+            <span>
+              <strong className="text-slate-900 dark:text-white">
+                Job Acceptance Fee ({commerceConfig.jobAcceptanceFeePercent}%):
+              </strong>{' '}
+              When an employer confirms your hire,{' '}
+              <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                {commerceConfig.jobAcceptanceFeePercent}%
+              </span>{' '}
+              of the job price (e.g.{' '}
+              <span className="font-mono font-semibold">
+                {formatINR(Math.round(((100 * commerceConfig.jobAcceptanceFeePercent) / 100) * 100) / 100)}
+              </span>{' '}
+              on ₹100) is deducted from Available Balance.
+            </span>
+          )}
         </div>
         <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
           PAN / KYC docs stay in Identity Vault

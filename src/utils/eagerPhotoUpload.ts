@@ -1,7 +1,7 @@
 import { DRIVE_CATEGORY_FOLDERS, type DriveFileCategory, type DriveStoredFile } from '../types';
 import {
-  getAppsScriptUrl,
   getDriveImageSrc,
+  isLiveAppsScriptSession,
   uploadDriveFileViaScript,
 } from '../services/appsScriptBackend';
 import { compressImageToMaxKb, type CompressedImageResult } from './mediaAndAudio';
@@ -124,9 +124,8 @@ export function startEagerDrivePhotoUpload(opts: {
         opts.onCompressed?.(compressed);
       }
 
-      const scriptUrl = getAppsScriptUrl();
       const online = typeof navigator === 'undefined' ? true : navigator.onLine;
-      if (!scriptUrl || !online) {
+      if (!isLiveAppsScriptSession() || !online) {
         opts.onStatusChange?.('queued_offline');
         return null;
       }

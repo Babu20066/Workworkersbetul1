@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BadgeCheck,
@@ -67,6 +67,11 @@ import { JobsMap } from './JobsMap';
 import { MovablePostJobFab } from './MovablePostJobFab';
 import { AnimeEmptyStateCard } from './AnimeMascotCompanion';
 import { CATEGORY_PIN_STYLES } from '../utils/mapPinStyles';
+import { createRafThrottle } from '../utils/mapClustering';
+import {
+  ExploreCardsSkeleton,
+  ExploreListSkeleton,
+} from './ViewSkeleton';
 import { buildJobCategoryGroups, normalizeJobCategory, type JobCategoryGroup } from '../utils/jobGroups';
 import {
   TOP_MAP_HALF_PCT,
@@ -441,6 +446,13 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
   const handlePointerStartPctRef = useRef<number>(TOP_MAP_HALF_PCT);
   const handlePointerMovedRef = useRef<boolean>(false);
   const skipNextClickUntilRef = useRef<number>(0);
+  const skipNextCardClickUntilRef = useRef<number>(0);
+  const suppressAutoCloseUntilRef = useRef<number>(0);
+  const hoverPinTimerRef = useRef<number>(0);
+  const hoverPinRafRef = useRef<ReturnType<typeof createRafThrottle<[string]>> | null>(null);
+  const mapJobsDebounceRef = useRef<number>(0);
+  const mapJobsRafRef = useRef<ReturnType<typeof createRafThrottle<[Job[]]>> | null>(null);
+  const deferredSearch = useDeferredValue(search);
 
   const isSearchExpanded = isKeywordFocused || isAreaFocused || areaDropdownOpen;
   const showTopCollapsibleMap = viewMode === 'cards' || viewMode === 'list';
@@ -504,17 +516,11 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           const vh = window.innerHeight;
           const nextPx = resolveTopMapPctHeightPx(pctNow, vh);
           const stage = deriveTopMapStage(pctNow);
-          container.style.transition = scrubbingNow ? 'none' : '';
-          container.style.willChange = scrubbingNow ? 'height' : '';
           container.style.height = `${nextPx}px`;
           container.dataset.mapStage = stage;
           container.dataset.mapPct = String(Math.round(pctNow));
-          if (pctNow <= 1) {
-            container.style.opacity = '0';
-          } else {
-            container.style.opacity = '';
-          }
-          if (topMapInnerRef.current && nextPx > 0) {
+          container.style.opacity = pctNow <= 1 ? '0' : '1';
+          if (topMapInnerRef.current && nextPx > 0 && !scrubbingNow) {
             const minInnerPx = resolveTopMapPctHeightPx(
               pctNow >= 52 ? TOP_MAP_MAX_PCT : TOP_MAP_HALF_PCT,
               vh
@@ -560,6 +566,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             currentMapPct: liveMapPctRef.current,
             isScrubbing: isScrubbingRef.current,
             showTopCollapsibleMap,
+            inOpenCooldown: Date.now() < suppressAutoCloseUntilRef.current,
           })
         ) {
           commitTopMapPct(0, false);
@@ -586,11 +593,18 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       if (!target) return false;
       if (topMapContainerRef.current?.contains(target)) return true;
       const el = target instanceof Element ? target : target.parentElement;
-      if (
-        el?.closest(
-          '[role="listbox"], [role="dialog"], button, a, input, textarea, select, [role="button"], [role="tab"]'
-        )
-      ) {
+      if (!el) return false;
+      if (el.closest('[role="listbox"], [role="dialog"], input, textarea, select, [role="tab"]')) {
+        return true;
+      }
+      // Allow deliberate vertical pull-to-open/close on Job Set & Job Cards,
+      // while skipping inner action controls (bookmark, share, directions, etc.)
+      const pullZone = el.closest('[data-map-pull-zone="true"]');
+      const interactiveEl = el.closest('button, a, [role="button"]');
+      if (interactiveEl) {
+        if (pullZone && interactiveEl === pullZone) {
+          return false;
+        }
         return true;
       }
       return false;
@@ -607,15 +621,18 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
         });
         wheelStartedClosedRef.current = false;
         wheelOpenAccumRef.current = 0;
+        if (settled >= 20) {
+          suppressAutoCloseUntilRef.current = Date.now() + 350;
+        }
         commitTopMapPct(settled, false);
-      }, 130);
+      }, 75);
     };
 
     const onWheel = (e: WheelEvent) => {
       if (document.querySelector('[role="dialog"]')) return;
       const target = e.target as Node | null;
       if (isInsideInteractiveSkipTarget(target)) {
-        return; // Allow native Google Map zoom, area dropdown scroll, and buttons/dialogs
+        return; // Allow native Leaflet map zoom, dropdown scroll, and inner controls
       }
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       const curScrollY = window.scrollY || document.documentElement.scrollTop || 0;
@@ -628,11 +645,26 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       const curPct = liveMapPctRef.current;
       if (e.deltaY > 0 && curPct > 0) {
         wheelOpenAccumRef.current = 0;
+        // Fast downward scroll closes map cleanly without trapping the page
+        if (e.deltaY >= 40 && !wheelSettleTimerRef.current) {
+          commitTopMapPct(0, false);
+          return;
+        }
+        const nextPct = scrubTopMapPct(curPct, -e.deltaY * 1.15, window.innerHeight);
+        if (nextPct <= 4) {
+          if (wheelSettleTimerRef.current) {
+            window.clearTimeout(wheelSettleTimerRef.current);
+            wheelSettleTimerRef.current = 0;
+          }
+          wheelStartedClosedRef.current = false;
+          commitTopMapPct(0, false);
+          return;
+        }
         e.preventDefault();
         if (!wheelSettleTimerRef.current) {
           wheelStartedClosedRef.current = false;
         }
-        const nextPct = scrubTopMapPct(curPct, -e.deltaY * 0.8, window.innerHeight);
+        suppressAutoCloseUntilRef.current = Date.now() + 250;
         commitTopMapPct(nextPct, true);
         scheduleWheelSettle();
       } else if (e.deltaY < 0 && curPct < TOP_MAP_MAX_PCT) {
@@ -646,7 +678,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             wheelOpenAccumRef.current = 0;
           }, 240);
           // Require a deliberate upward wheel overscroll before opening a closed map
-          if (wheelOpenAccumRef.current > -64) {
+          if (wheelOpenAccumRef.current > -48) {
             return;
           }
         }
@@ -654,7 +686,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
         if (!wheelSettleTimerRef.current) {
           wheelStartedClosedRef.current = curPct < 1;
         }
-        const nextPct = scrubTopMapPct(curPct, -e.deltaY * 0.8, window.innerHeight);
+        suppressAutoCloseUntilRef.current = Date.now() + 450;
+        const nextPct = scrubTopMapPct(curPct, -e.deltaY * 1.05, window.innerHeight);
         commitTopMapPct(nextPct, true);
         scheduleWheelSettle();
       }
@@ -709,22 +742,25 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       const curPct = liveMapPctRef.current;
 
       if (!touchGestureEngagedRef.current) {
-        if (Math.abs(cumDy) <= Math.abs(cumDx) * 1.25) return;
+        if (Math.abs(cumDy) <= Math.abs(cumDx) * 1.2) return;
         if (curPct < 1) {
           if (curScrollY > 2) return;
-          if (cumDy < 40) return;
+          if (cumDy < 28) return;
         } else {
-          if (curScrollY > 4 || Math.abs(cumDy) < 18) return;
+          if (curScrollY > 4 || Math.abs(cumDy) < 16) return;
           if (!((cumDy < 0 && curPct > 0) || (cumDy > 0 && curPct < TOP_MAP_MAX_PCT))) return;
         }
         touchGestureEngagedRef.current = true;
+        skipNextCardClickUntilRef.current = Date.now() + 300;
+        suppressAutoCloseUntilRef.current = Date.now() + 500;
       }
 
       if (curScrollY > 4) return;
 
       if ((stepDy < 0 && curPct > 0) || (stepDy > 0 && curPct < TOP_MAP_MAX_PCT)) {
+        if (e.cancelable) e.preventDefault();
         const effectiveDelta =
-          curPct < 1 && touchStartedClosedRef.current && stepDy < 28 ? Math.max(stepDy, 28) : stepDy;
+          curPct < 1 && touchStartedClosedRef.current && stepDy < 24 ? Math.max(stepDy, 24) : stepDy;
         const nextPct = scrubTopMapPct(curPct, effectiveDelta, window.innerHeight);
         commitTopMapPct(nextPct, true);
       }
@@ -732,9 +768,13 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
 
     const onTouchEnd = () => {
       if (touchGestureEngagedRef.current && !touchStartedInMapRef.current) {
+        skipNextCardClickUntilRef.current = Date.now() + 260;
         const settled = settleTopMapPct(liveMapPctRef.current, {
           startedClosed: touchStartedClosedRef.current,
         });
+        if (settled >= 20) {
+          suppressAutoCloseUntilRef.current = Date.now() + 450;
+        }
         commitTopMapPct(settled, false);
       }
       touchLastYRef.current = null;
@@ -747,7 +787,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
 
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('touchstart', onTouchStart, { passive: true });
-    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
     window.addEventListener('touchcancel', onTouchEnd, { passive: true });
     return () => {
@@ -759,6 +799,14 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       if (wheelOpenResetTimerRef.current) {
         window.clearTimeout(wheelOpenResetTimerRef.current);
       }
+      if (hoverPinTimerRef.current) {
+        window.clearTimeout(hoverPinTimerRef.current);
+      }
+      hoverPinRafRef.current?.cancel();
+      if (mapJobsDebounceRef.current) {
+        window.clearTimeout(mapJobsDebounceRef.current);
+      }
+      mapJobsRafRef.current?.cancel();
     };
   }, [showTopCollapsibleMap, commitTopMapPct]);
 
@@ -804,6 +852,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     if (Date.now() < skipNextClickUntilRef.current) {
       return;
     }
+    suppressAutoCloseUntilRef.current = Date.now() + 500;
     const cur = liveMapPctRef.current;
     if (cur < 1) {
       commitTopMapPct(TOP_MAP_HALF_PCT, false);
@@ -993,7 +1042,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     () =>
       filterAndSortJobsForArea({
         jobs: openJobs,
-        searchQuery: search,
+        searchQuery: deferredSearch,
         searchAreaFocus,
         userCoords,
         category: 'all',
@@ -1008,7 +1057,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       }),
     [
       openJobs,
-      search,
+      deferredSearch,
       searchAreaFocus,
       userCoords,
       payPeriod,
@@ -1119,6 +1168,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       commitRecentSearch(area.label);
       if (showTopCollapsibleMap) {
         if (liveMapPctRef.current < 20) {
+          suppressAutoCloseUntilRef.current = Date.now() + 700;
           commitTopMapPct(TOP_MAP_HALF_PCT, false);
         }
       }
@@ -1174,10 +1224,13 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     setActivePinJobId(job.id);
     setFocusJobTick((n) => n + 1);
     if (showTopCollapsibleMap) {
+      suppressAutoCloseUntilRef.current = Date.now() + 700;
+      if (typeof window !== 'undefined' && window.scrollY > 4) {
+        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      }
       if (liveMapPctRef.current < 20) {
         commitTopMapPct(TOP_MAP_HALF_PCT, false);
       }
-      window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
     window.setTimeout(() => {
@@ -1190,6 +1243,34 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     () => allInRangeResult.items.map((x) => x.job),
     [allInRangeResult.items]
   );
+  // Debounce + rAF-throttle updates sent to map clustering so rapid search/filter typing never freezes the map
+  const [mapJobsForClustering, setMapJobsForClustering] = useState<Job[]>(() => allMappedJobsArray);
+  useEffect(() => {
+    if (!mapJobsRafRef.current) {
+      mapJobsRafRef.current = createRafThrottle((nextJobs: Job[]) => {
+        startTransition(() => setMapJobsForClustering(nextJobs));
+      });
+    }
+    if (mapJobsDebounceRef.current) {
+      window.clearTimeout(mapJobsDebounceRef.current);
+    }
+    // First populated load is applied immediately via rAF for instant map paint
+    if (mapJobsForClustering.length === 0 && allMappedJobsArray.length > 0) {
+      mapJobsRafRef.current(allMappedJobsArray);
+      return;
+    }
+    mapJobsDebounceRef.current = window.setTimeout(() => {
+      mapJobsDebounceRef.current = 0;
+      mapJobsRafRef.current?.(allMappedJobsArray);
+    }, 140);
+    return () => {
+      if (mapJobsDebounceRef.current) {
+        window.clearTimeout(mapJobsDebounceRef.current);
+        mapJobsDebounceRef.current = 0;
+      }
+    };
+  }, [allMappedJobsArray]);
+
   const mappedJobsArray = useMemo(() => jobsWithDistance.map((x) => x.job), [jobsWithDistance]);
 
   const activeSpotIndex = useMemo(
@@ -1318,6 +1399,20 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     viewMode === 'map' ||
     (showTopCollapsibleMap && topMapStage !== 'closed');
 
+  const scheduleHoverPin = (jobId: string) => {
+    if (!shouldSyncHoverToMap) return;
+    if (!hoverPinRafRef.current) {
+      hoverPinRafRef.current = createRafThrottle((nextId: string) => {
+        startTransition(() => setActivePinJobId(nextId));
+      });
+    }
+    if (hoverPinTimerRef.current) window.clearTimeout(hoverPinTimerRef.current);
+    hoverPinTimerRef.current = window.setTimeout(() => {
+      hoverPinTimerRef.current = 0;
+      hoverPinRafRef.current?.(jobId);
+    }, 75);
+  };
+
   const renderJobCard = (job: Job, distanceKm: number | null) => {
     const isApplied = appliedJobIds.has(job.id);
     const isSaved = savedJobIds.has(job.id);
@@ -1334,12 +1429,14 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       <article
         key={job.id}
         id={`explore-job-card-${job.id}`}
-        onMouseEnter={shouldSyncHoverToMap ? () => setActivePinJobId(job.id) : undefined}
+        data-map-pull-zone="true"
+        onMouseEnter={shouldSyncHoverToMap ? () => scheduleHoverPin(job.id) : undefined}
         onClick={() => {
+          if (Date.now() < skipNextCardClickUntilRef.current) return;
           if (search.trim()) commitRecentSearch(search);
           onSelectJob(job);
         }}
-        className={`glass-3d-card shine-card-3d job-card-perf rounded-3xl border cursor-pointer app-row-tap card-elevate flex flex-col justify-between hover:scale-[1.015] hover:-translate-y-1 hover:shadow-[0_18px_38px_-14px_rgba(67,56,202,0.28)] dark:hover:shadow-[0_18px_38px_-14px_rgba(56,189,248,0.22)] transition-[transform,box-shadow,border-color] duration-200 ease-out group ${
+        className={`glass-3d-card shine-card-3d job-card-perf job-card-animated rounded-3xl border cursor-pointer app-row-tap flex flex-col justify-between group ${
           workPrefs.compactJobCards ? 'p-3.5' : 'p-4 sm:p-5'
         } ${
           isHighlighted
@@ -1368,7 +1465,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                       e.currentTarget.src = ASSETS.employerAvatar;
                     }
                   }}
-                  className="w-full h-full object-cover"
+                  className="w-full h-full object-cover job-card-thumb-img"
                 />
                 {job.workPhotos && job.workPhotos.length > 1 && (
                   <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded-md bg-slate-950/75 text-[10px] font-mono font-semibold text-white">
@@ -1516,7 +1613,9 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                 isApplied ? 'text-emerald-700 dark:text-emerald-400' : 'brand-text'
               }`}
             >
-              {isApplied ? t.applied : `${t.acceptJob} →`}
+              <span className="job-card-cta-arrow">
+                {isApplied ? t.applied : `${t.acceptJob} →`}
+              </span>
             </span>
           </div>
         </div>
@@ -1535,12 +1634,14 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       <article
         key={job.id}
         id={`explore-job-card-${job.id}`}
-        onMouseEnter={shouldSyncHoverToMap ? () => setActivePinJobId(job.id) : undefined}
+        data-map-pull-zone="true"
+        onMouseEnter={shouldSyncHoverToMap ? () => scheduleHoverPin(job.id) : undefined}
         onClick={() => {
+          if (Date.now() < skipNextCardClickUntilRef.current) return;
           if (search.trim()) commitRecentSearch(search);
           onSelectJob(job);
         }}
-        className={`job-list-row-perf rounded-xl border bg-white dark:bg-slate-900 px-3.5 py-3 cursor-pointer hover:scale-[1.008] hover:shadow-md transition-[transform,box-shadow,border-color] duration-200 ease-out flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+        className={`job-list-row-perf job-list-row-animated rounded-xl border bg-white dark:bg-slate-900 px-3.5 py-3 cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3 group ${
           isHighlighted
             ? 'brand-border ring-1 ring-blue-600/20'
             : 'border-slate-200 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-500/40'
@@ -1644,7 +1745,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
               <Bookmark className={`w-3.5 h-3.5 ${isSaved ? 'fill-current' : ''}`} />
             </button>
             <span
-              className={`ml-1 text-xs font-semibold whitespace-nowrap ${
+              className={`ml-1 text-xs font-semibold whitespace-nowrap job-card-cta-arrow ${
                 isApplied ? 'text-emerald-700 dark:text-emerald-400' : 'brand-text'
               }`}
             >
@@ -1666,7 +1767,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           data-map-stage={isTopMapCovered ? 'closed' : topMapStage}
           data-map-pct={Math.round(effectiveMapPct)}
           style={{ height: `${effectiveTopMapHeightPx}px` }}
-          className={`sticky top-14 z-0 overflow-hidden contain-layout transition-[height,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          className={`sticky top-14 z-0 overflow-hidden transition-opacity duration-150 ${
             isTopMapCovered
               ? 'opacity-0 pointer-events-none'
               : 'opacity-100'
@@ -1681,7 +1782,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           >
             <div className="w-full h-full">
               <JobsMap
-                jobs={allMappedJobsArray}
+                jobs={mapJobsForClustering}
                 selectedJobId={activePinJobId}
                 onSelectJob={(job) => {
                   setActivePinJobId(job.id);
@@ -1718,9 +1819,9 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
         ref={slidingSheetRef}
         className={
           showTopCollapsibleMap
-            ? `relative z-10 rounded-t-[28px] bg-[#eef2ff] dark:bg-[#0b0f22] transition-[margin,padding] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            ? `relative z-10 rounded-t-[28px] bg-[#eef2ff] dark:bg-[#0b0f22] ${
                 effectiveTopMapHeightPx > 0
-                  ? 'space-y-2.5 -mt-5 pt-2 px-0.5 shadow-[0_-12px_28px_-12px_rgba(15,23,42,0.22)] dark:shadow-[0_-12px_28px_-12px_rgba(0,0,0,0.65)] border-t border-white/90 dark:border-white/10'
+                  ? 'space-y-2.5 -mt-5 pt-2 px-0.5 shadow-[0_-10px_24px_-12px_rgba(15,23,42,0.2)] dark:shadow-[0_-10px_24px_-12px_rgba(0,0,0,0.6)] border-t border-white/90 dark:border-white/10'
                   : 'space-y-3 mt-0 pt-0 rounded-t-none bg-transparent dark:bg-transparent'
               }`
             : 'space-y-3'
@@ -2000,8 +2101,9 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     if (topMapStage === 'closed') {
-                      if (typeof window !== 'undefined' && window.scrollY > 12) {
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      suppressAutoCloseUntilRef.current = Date.now() + 700;
+                      if (typeof window !== 'undefined' && window.scrollY > 4) {
+                        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
                       }
                       commitTopMapPct(TOP_MAP_HALF_PCT, false);
                     } else {
@@ -2597,21 +2699,15 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       {viewMode === 'cards' && (
         <div>
           {loading ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4">
-              {[1, 2, 3, 4].map((n) => (
-                <div
-                  key={n}
-                  className="h-44 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 animate-pulse"
-                />
-              ))}
-            </div>
+            <ExploreCardsSkeleton count={6} />
           ) : showJobSetsOverview ? (
             jobCategoryGroups.length === 0 ? (
               renderEmptyState()
             ) : (
               <div
+                key={`cards-sets-${savedOnly ? 'saved' : 'all'}`}
                 data-testid="explore-job-sets-grid"
-                className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-4"
+                className="job-stagger-grid grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-4"
               >
                 {jobCategoryGroups.map((group) => {
                   const Icon = GROUP_ICON_MAP[group.id] || Store;
@@ -2622,8 +2718,12 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                       key={group.id}
                       type="button"
                       data-testid={`job-set-card-${group.id}`}
-                      onClick={() => setCategory(group.id)}
-                      className="text-left glass-3d-card shine-card-3d rounded-3xl border border-white/95 dark:border-white/15 hover:border-indigo-300 dark:hover:border-sky-400/50 p-4 sm:p-5 flex flex-col justify-between gap-3 cursor-pointer hover:scale-[1.02] hover:-translate-y-1 hover:shadow-[0_20px_42px_-16px_rgba(67,56,202,0.3)] dark:hover:shadow-[0_20px_42px_-16px_rgba(56,189,248,0.22)] transition-[transform,box-shadow,border-color] duration-200 ease-out group"
+                      data-map-pull-zone="true"
+                      onClick={() => {
+                        if (Date.now() < skipNextCardClickUntilRef.current) return;
+                        setCategory(group.id);
+                      }}
+                      className="text-left glass-3d-card shine-card-3d job-card-animated rounded-3xl border border-white/95 dark:border-white/15 hover:border-indigo-300 dark:hover:border-sky-400/50 p-4 sm:p-5 flex flex-col justify-between gap-3 cursor-pointer group"
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-center gap-3 min-w-0">
@@ -2698,7 +2798,11 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           ) : jobsWithDistance.length === 0 ? (
             renderEmptyState()
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4">
+            <div
+              key={`cards-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
+              data-testid="explore-jobs-cards-grid"
+              className="job-stagger-grid grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4"
+            >
               {jobsWithDistance.map(({ job, distanceKm }) => renderJobCard(job, distanceKm))}
             </div>
           )}
@@ -2708,19 +2812,16 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       {viewMode === 'list' && (
         <div>
           {loading ? (
-            <div className="space-y-2.5">
-              {[1, 2, 3, 4, 5].map((n) => (
-                <div
-                  key={n}
-                  className="h-20 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 animate-pulse"
-                />
-              ))}
-            </div>
+            <ExploreListSkeleton count={5} />
           ) : showJobSetsOverview ? (
             jobCategoryGroups.length === 0 ? (
               renderEmptyState()
             ) : (
-              <div data-testid="explore-job-sets-list" className="space-y-2.5">
+              <div
+                key={`list-sets-${savedOnly ? 'saved' : 'all'}`}
+                data-testid="explore-job-sets-list"
+                className="job-stagger-list space-y-2.5"
+              >
                 {jobCategoryGroups.map((group) => {
                   const Icon = GROUP_ICON_MAP[group.id] || Store;
                   const pinStyle = CATEGORY_PIN_STYLES[group.id] || CATEGORY_PIN_STYLES.other;
@@ -2729,12 +2830,16 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                     <button
                       key={group.id}
                       type="button"
-                      onClick={() => setCategory(group.id)}
-                      className="w-full text-left rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-300 dark:hover:border-sky-500/40 px-4 py-3.5 hover:scale-[1.008] hover:shadow-md transition-[transform,box-shadow,border-color] duration-200 ease-out flex items-center justify-between gap-3 cursor-pointer"
+                      data-map-pull-zone="true"
+                      onClick={() => {
+                        if (Date.now() < skipNextCardClickUntilRef.current) return;
+                        setCategory(group.id);
+                      }}
+                      className="w-full text-left job-list-row-animated rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-300 dark:hover:border-sky-500/40 px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer group"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <span
-                          className="w-10 h-10 rounded-xl flex items-center justify-center text-white shrink-0"
+                          className="w-10 h-10 rounded-xl flex items-center justify-center text-white shrink-0 transition-transform duration-200 group-hover:scale-105"
                           style={{ backgroundColor: accent }}
                         >
                           <Icon className="w-4.5 h-4.5" />
@@ -2749,7 +2854,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                           </p>
                         </div>
                       </div>
-                      <span className="text-xs font-bold brand-text whitespace-nowrap inline-flex items-center gap-1 shrink-0">
+                      <span className="text-xs font-bold brand-text whitespace-nowrap inline-flex items-center gap-1 shrink-0 job-card-cta-arrow">
                         Open ({group.count})
                         <ChevronRight className="w-3.5 h-3.5" />
                       </span>
@@ -2761,7 +2866,11 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           ) : jobsWithDistance.length === 0 ? (
             renderEmptyState()
           ) : (
-            <div className="space-y-2">
+            <div
+              key={`list-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
+              data-testid="explore-jobs-list"
+              className="job-stagger-list space-y-2"
+            >
               {jobsWithDistance.map(({ job, distanceKm }) => renderCompactListRow(job, distanceKm))}
             </div>
           )}
@@ -2776,7 +2885,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             className="lg:col-span-6 lg:order-2 lg:sticky lg:top-20 h-[420px] lg:h-[calc(100vh-140px)] min-h-[420px]"
           >
             <JobsMap
-              jobs={allMappedJobsArray}
+              jobs={mapJobsForClustering}
               selectedJobId={activePinJobId}
               onSelectJob={(job) => {
                 setActivePinJobId(job.id);
@@ -2809,18 +2918,15 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           {/* Job List Column */}
           <div className="lg:col-span-6 lg:order-1 space-y-3">
             {loading ? (
-              <div className="space-y-3">
-                {[1, 2, 3].map((n) => (
-                  <div
-                    key={n}
-                    className="h-36 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 animate-pulse"
-                  />
-                ))}
-              </div>
+              <ExploreCardsSkeleton count={3} />
             ) : jobsWithDistance.length === 0 ? (
               renderEmptyState()
             ) : (
-              <div className="space-y-3">
+              <div
+                key={`split-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
+                data-testid="explore-jobs-split-list"
+                className="job-stagger-list space-y-3"
+              >
                 {jobsWithDistance.map(({ job, distanceKm }) => renderJobCard(job, distanceKm))}
               </div>
             )}
@@ -2834,7 +2940,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           className="h-[calc(100dvh-295px)] min-h-[390px] sm:h-[calc(100vh-220px)] sm:min-h-[500px] max-h-[760px]"
         >
           <JobsMap
-            jobs={allMappedJobsArray}
+            jobs={mapJobsForClustering}
             selectedJobId={activePinJobId}
             onSelectJob={(job) => {
               setActivePinJobId(job.id);

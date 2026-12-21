@@ -117,8 +117,9 @@ export function shouldAutoCloseTopMapOnScroll(params: {
   currentMapPct: number;
   isScrubbing: boolean;
   showTopCollapsibleMap: boolean;
+  inOpenCooldown?: boolean;
 }): boolean {
-  if (!params.showTopCollapsibleMap || params.isScrubbing) return false;
+  if (!params.showTopCollapsibleMap || params.isScrubbing || params.inOpenCooldown) return false;
   if (params.currentMapPct <= 0) return false;
   return params.scrollY > 18;
 }

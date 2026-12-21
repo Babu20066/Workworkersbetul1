@@ -355,13 +355,24 @@ const LeafletLocationCanvas: React.FC<{
     mapRef.current = map;
     markerRef.current = marker;
 
+    let lastW = 0;
+    let lastH = 0;
+    let roTimer = 0;
+    let roRaf = 0;
+
     const safeInvalidate = () => {
       const internal = map as unknown as {
         _loaded?: boolean;
         _mapPane?: HTMLElement;
         _container?: HTMLElement;
       };
-      if (!alive || !internal._loaded || !internal._mapPane || !internal._container) return;
+      const node = containerRef.current;
+      if (!alive || !node || !internal._loaded || !internal._mapPane || !internal._container) return;
+      const w = node.clientWidth;
+      const h = node.clientHeight;
+      if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
+      lastW = w;
+      lastH = h;
       try {
         map.invalidateSize({ animate: false });
       } catch {
@@ -369,17 +380,31 @@ const LeafletLocationCanvas: React.FC<{
       }
     };
 
-    const timer = window.setTimeout(safeInvalidate, 120);
+    const scheduleInvalidate = () => {
+      if (roTimer) window.clearTimeout(roTimer);
+      roTimer = window.setTimeout(() => {
+        roTimer = 0;
+        if (roRaf) window.cancelAnimationFrame(roRaf);
+        roRaf = window.requestAnimationFrame(() => {
+          roRaf = 0;
+          safeInvalidate();
+        });
+      }, 120);
+    };
+
+    const timer = window.setTimeout(safeInvalidate, 140);
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
-      ro = new ResizeObserver(safeInvalidate);
+      ro = new ResizeObserver(scheduleInvalidate);
       ro.observe(containerRef.current);
     }
 
     return () => {
       alive = false;
       window.clearTimeout(timer);
+      if (roTimer) window.clearTimeout(roTimer);
+      if (roRaf) window.cancelAnimationFrame(roRaf);
       ro?.disconnect();
       try {
         map.stop();

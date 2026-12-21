@@ -41,6 +41,7 @@ export function buildOptimisticHireState(params: {
   applications: Application[];
   transactions: Transaction[];
   jobAcceptanceFeePercent?: number;
+  enableJobFees?: boolean;
   nowIso?: string;
 }): OptimisticHireResult {
   const nowIso = params.nowIso || new Date().toISOString();
@@ -50,9 +51,12 @@ export function buildOptimisticHireState(params: {
     workerId: params.application.workerId,
   });
 
-  const feePct = Math.min(50, Math.max(0, Number(params.jobAcceptanceFeePercent) || 0));
-  const feeAmount = calculateJobAcceptanceFee(params.job.payAmount, feePct);
-  const needsEscrowLock = params.job.escrowStatus !== 'funded';
+  const chargesEnabled = params.enableJobFees !== false;
+  const feePct = chargesEnabled
+    ? Math.min(50, Math.max(0, Number(params.jobAcceptanceFeePercent) || 0))
+    : 0;
+  const feeAmount = chargesEnabled ? calculateJobAcceptanceFee(params.job.payAmount, feePct) : 0;
+  const needsEscrowLock = chargesEnabled && params.job.escrowStatus !== 'funded';
 
   const nextApplications = params.applications.map((a) =>
     a.id === params.application.id
@@ -88,13 +92,20 @@ export function buildOptimisticHireState(params: {
       ? `${params.application.workerName} (${hiredCount}/${workersNeeded} hired)`
       : params.application.workerName;
 
+  const nextEscrowStatus: Job['escrowStatus'] =
+    params.job.escrowStatus === 'funded'
+      ? 'funded'
+      : chargesEnabled
+      ? 'funded'
+      : 'waived';
+
   const nextJobs = params.jobs.map((j) =>
     j.id === params.job.id
       ? {
           ...j,
           status: nextStatus,
           isPublic: nextIsPublic,
-          escrowStatus: 'funded' as const,
+          escrowStatus: nextEscrowStatus,
           assignedWorkerId: params.application.workerId,
           assignedWorkerName: displayWorkerName,
           extra: {

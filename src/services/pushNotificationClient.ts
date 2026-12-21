@@ -716,9 +716,26 @@ export async function dispatchServerPush(params: {
   url?: string;
   jobId?: string;
   urgent?: boolean;
+  skipFirestoreNotification?: boolean;
   actions?: Array<{ action: string; title: string }>;
 }): Promise<void> {
   if (!params.callerUid || !params.recipientUid) return;
+
+  if (!params.skipFirestoreNotification && isFirebaseConfigured()) {
+    void sendFirebaseNotification({
+      userId: params.recipientUid,
+      senderUid: params.senderUid || params.callerUid,
+      senderName: params.senderName,
+      title: params.title,
+      message: params.message,
+      type: params.type || (params.category === 'messages' ? 'job_message' : 'system'),
+      read: false,
+      jobId: params.jobId,
+      jobTitle: params.jobTitle,
+      targetView: params.targetView,
+    }).catch(() => false);
+  }
+
   try {
     await fetch('/api/push/notify', {
       method: 'POST',

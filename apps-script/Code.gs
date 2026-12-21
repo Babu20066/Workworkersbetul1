@@ -1,36 +1,33 @@
 /**
  * ============================================================================
- * Work Workers — Google Apps Script Backend (Google Sheets + Google Drive + Auth)
+ * Work Workers — Google Apps Script Backend v3 (Sheets + Drive + Firebase Bridge)
  * ============================================================================
+ * NO EMAIL/PASSWORD REQUIRED FOR DRIVE & SHEETS UPDATES:
+ *   Users authenticated via Google Sign-In (Firebase ID Token) automatically
+ *   sync records and upload/fetch/edit/delete Drive photos without any password.
+ *
  * SETUP STEPS:
- * 1. Go to https://script.google.com/ -> Click "New project" (or open a Google Sheet -> Extensions -> Apps Script).
- * 2. Delete default code and paste this ENTIRE script into Code.gs, then Save (Ctrl+S).
- * 3. Configure Environment Variables in Apps Script:
- *    Project Settings (gear icon) -> Script properties -> Add script property:
- *      - PRIME_ADMIN_EMAIL         (your primary admin email)
- *      - PRIME_ADMIN_PASSWORD      (primary admin login password)
+ * 1. Open https://script.google.com/ -> New project (or Sheet -> Extensions -> Apps Script).
+ * 2. Paste this entire Code.gs and Save (Ctrl+S).
+ * 3. Project Settings -> Script properties:
+ *      - PRIME_ADMIN_EMAIL         (default: partebhupendra8989@gmail.com)
+ *      - FIREBASE_API_KEY          (Firebase Web API key — verifies Google Sign-In ID tokens)
+ *      - FIREBASE_PROJECT_ID       (optional — validates token aud/iss)
  *      - CONTROLLER_PIN            (6-digit App Controller PIN)
- *      - APPS_SCRIPT_SHARED_SECRET (optional secret if routing via your web server proxy)
- *      - GOOGLE_MAPS_API_KEY       (optional browser Maps key)
- *      - SCIFI_VIDEO_URL           (optional intro MP4 URL)
- *      - APP_SHARE_URL             (optional live web app URL)
- *      - ADMIN_WHATSAPP_HELP       (optional support WhatsApp number/link)
+ *      - APPS_SCRIPT_SHARED_SECRET (optional proxy secret)
+ *      - GOOGLE_MAPS_API_KEY       (optional Maps key)
  *      - CACHE_TTL_SECONDS         (optional, default 300)
- *    Or run setupEnvironmentProperties({...}) once from the Apps Script Editor.
- * 4. Click "Deploy" -> "New deployment" -> Type: "Web app"
- *    - Execute as: "Me"
- *    - Who has access: "Anyone"
- * 5. Authorize Google Sheets & Google Drive permissions when prompted.
- * 6. Copy the Web App URL (https://script.google.com/macros/s/.../exec)
- *    and paste it inside Work Workers -> Settings -> Server (or set VITE_APPS_SCRIPT_URL / APPS_SCRIPT_URL).
+ * 4. Deploy -> New deployment -> Web app (Execute as: "Me", Who has access: "Anyone").
+ * 5. Authorize Sheets & Drive permissions once, then copy the /exec Web App URL into
+ *    Work Workers -> Settings -> Server.
  */
 
 var CONFIG = {
   SPREADSHEET_NAME: 'Work Workers Database',
   DRIVE_FOLDER_NAME: 'Work Workers Media & Docs',
-  UNIVERSAL_ENGINE_VERSION: 2,
-  UNIVERSAL_ENGINE_NAME: 'Work Workers Universal Engine v2 (Fast Env Edition)',
-  SESSION_TTL_DAYS: 30,
+  UNIVERSAL_ENGINE_VERSION: 3,
+  UNIVERSAL_ENGINE_NAME: 'Work Workers Universal Engine v3 (Fast Sync Edition)',
+  SESSION_TTL_DAYS: 7,
   HASH_ROUNDS: 250,
   MAX_UPLOAD_BYTES: 5 * 1024 * 1024, // 5 MB safe limit for Apps Script JSON upload
   MAX_BATCH_OPS: 15, // Max atomic operations in a single universal_batch call
@@ -49,12 +46,17 @@ var CONFIG = {
 var EXEC_PROPS_CACHE_ = null;
 var EXEC_RECORDS_CACHE_ = {};
 var EXEC_WS_CACHE_ = null;
+var EXEC_FIREBASE_AUTH_ = { idToken: '', error: '', code: '' };
+var EXEC_FIREBASE_USER_CREATED_ = false;
 
 function resetExecutionMemory_() {
   EXEC_PROPS_CACHE_ = null;
   EXEC_RECORDS_CACHE_ = {};
   EXEC_WS_CACHE_ = null;
+  EXEC_FIREBASE_AUTH_ = { idToken: '', error: '', code: '' };
+  EXEC_FIREBASE_USER_CREATED_ = false;
   SHEET_HEADER_CACHE_ = {};
+  SHEET_HEADER_INDEX_CACHE_ = {};
 }
 
 function getAllScriptProps_() {
@@ -87,7 +89,8 @@ function getPrimeAdminEmail_() {
   return normalizeEmail_(
     getScriptEnv_('PRIME_ADMIN_EMAIL', '') ||
       getScriptEnv_('ADMIN_EMAIL', '') ||
-      getScriptEnv_('VITE_PRIME_ADMIN_EMAIL', '')
+      getScriptEnv_('VITE_PRIME_ADMIN_EMAIL', '') ||
+      'partebhupendra8989@gmail.com'
   );
 }
 
@@ -134,6 +137,8 @@ function setupEnvironmentProperties(customProps) {
   var allowedKeys = [
     'PRIME_ADMIN_EMAIL',
     'PRIME_ADMIN_PASSWORD',
+    'FIREBASE_API_KEY',
+    'FIREBASE_PROJECT_ID',
     'CONTROLLER_PIN',
     'APPS_SCRIPT_SHARED_SECRET',
     'GOOGLE_MAPS_API_KEY',
@@ -181,6 +186,8 @@ function getEnvironmentDiagnostics_(spreadsheet) {
     primeAdminEmailConfigured: Boolean(primeEmail),
     primeAdminEmailMasked: primeEmail ? (primeEmail.slice(0, 2) + '***@' + (primeEmail.split('@')[1] || '')) : '',
     primeAdminPasswordConfigured: Boolean(getScriptEnv_('PRIME_ADMIN_PASSWORD', '')),
+    firebaseApiKeyConfigured: Boolean(getScriptEnv_('FIREBASE_API_KEY', '') || getScriptEnv_('VITE_FIREBASE_API_KEY', '')),
+    firebaseProjectId: getScriptEnv_('FIREBASE_PROJECT_ID', '') || getScriptEnv_('VITE_FIREBASE_PROJECT_ID', ''),
     controllerPinConfigured: Boolean((pinRow && String(pinRow.value || '')) || /^\d{6}$/.test(envPin)),
     sharedSecretProtected: Boolean(getScriptEnv_('APPS_SCRIPT_SHARED_SECRET', '')),
     mapsApiKeyConfigured: Boolean(getScriptEnv_('GOOGLE_MAPS_API_KEY', '')),
@@ -357,14 +364,7 @@ function doGet(e) {
         serverTime: nowIso_(),
       });
     }
-    if (action === 'public_snapshot') {
-      var sinceTs = (e && e.parameter && e.parameter.sinceTimestamp) ? String(e.parameter.sinceTimestamp) : '';
-      return jsonOut_(handleBootstrap_('', {
-        knownVersion: (e && e.parameter && e.parameter.knownVersion) ? String(e.parameter.knownVersion) : '',
-        sinceTimestamp: sinceTs,
-      }));
-    }
-    return jsonOut_({ ok: false, error: 'Use POST for API actions (or GET ?action=health / ?action=public_snapshot).' });
+    return jsonOut_({ ok: false, error: 'Use POST for API actions (or GET ?action=health).' });
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
   }
@@ -381,6 +381,8 @@ function doPost(e) {
 
     var action = String(body.action || '');
     var token = body.token ? String(body.token) : '';
+    var firebaseIdToken = body.firebaseIdToken ? String(body.firebaseIdToken).trim() : '';
+    EXEC_FIREBASE_AUTH_.idToken = firebaseIdToken;
     var payload = body.payload || {};
     var controllerToken = body.controllerToken
       ? String(body.controllerToken)
@@ -409,7 +411,7 @@ function doPost(e) {
     if (action === 'get_env_status') {
       var wsEnv = ensureWorkspace_();
       var envAuthorized = verifyControllerToken_(controllerToken);
-      if (!envAuthorized && token) {
+      if (!envAuthorized && (token || EXEC_FIREBASE_AUTH_.idToken)) {
         var envSess = verifySession_(wsEnv.spreadsheet, token);
         if (envSess && envSess.isAdmin) envAuthorized = true;
       }
@@ -432,6 +434,9 @@ function doPost(e) {
     }
     if (action === 'drive_list') {
       return jsonOut_(handleDriveList_(token));
+    }
+    if (action === 'drive_get') {
+      return jsonOut_(handleDriveGet_(token, payload));
     }
     if (action === 'drive_folders_list') {
       return jsonOut_(handleDriveFoldersList_(token));
@@ -456,6 +461,9 @@ function doPost(e) {
     }
     if (action === 'get_storage_stats') {
       return jsonOut_(handleGetStorageStats_(token));
+    }
+    if (action === 'send_notification_email') {
+      return jsonOut_(handleSendNotificationEmail_(token, payload));
     }
 
     // Mutating actions use short-held ScriptLock + retryable error code when busy
@@ -570,6 +578,9 @@ function doPost(e) {
         case 'drive_delete':
           res = handleDriveDelete_(token, payload);
           break;
+        case 'admin_bulk_sync_users':
+          res = handleAdminBulkSyncUsers_(token, payload);
+          break;
         case 'ensure_drive_folder':
           res = handleEnsureDriveFolder_(token, payload);
           break;
@@ -639,6 +650,9 @@ function doPost(e) {
         case 'controller_change_pin':
           res = handleControllerChangePin_(controllerToken, payload);
           break;
+        case 'controller_sync_firebase_env':
+          res = handleControllerSyncFirebaseEnv_(token, controllerToken, payload);
+          break;
         case 'controller_admin_register':
           res = handleControllerAdminRegister_(token, controllerToken, payload);
           break;
@@ -690,6 +704,15 @@ function doPost(e) {
         case 'admin_migrate_roles':
           res = handleAdminMigrateRoles_(token);
           break;
+        case 'admin_storage_breakdown':
+          res = handleAdminStorageBreakdown_(token);
+          break;
+        case 'admin_cleanup_inactive_users':
+          res = handleAdminCleanupInactiveUsers_(token, payload);
+          break;
+        case 'admin_hyper_reset':
+          res = handleAdminHyperReset_(token, payload);
+          break;
         default:
           return jsonOut_({ ok: false, error: 'Unknown action: ' + action });
       }
@@ -703,7 +726,15 @@ function doPost(e) {
       lock.releaseLock();
     }
   } catch (err) {
-    return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
+    var errMsg = String(err && err.message ? err.message : err);
+    var errCode = EXEC_FIREBASE_AUTH_.code || (err && err.code ? String(err.code) : '');
+    var isExpired = errCode === 'SESSION_EXPIRED';
+    var isRetryable = errCode === 'TOKEN_VERIFY_RETRYABLE';
+    var outErr = { ok: false, error: errMsg };
+    if (errCode) outErr.code = errCode;
+    if (isExpired) outErr.sessionExpired = true;
+    if (isRetryable) outErr.retryable = true;
+    return jsonOut_(outErr);
   }
 }
 
@@ -1308,13 +1339,13 @@ function handleSignIn_(payload) {
 }
 
 function handleAuthCheck_(token) {
-  if (!token) {
+  if (!token && !EXEC_FIREBASE_AUTH_.idToken) {
     return { ok: false, valid: false, error: 'No session token provided.' };
   }
   var ws = ensureWorkspace_();
   var session = verifySession_(ws.spreadsheet, token);
   if (!session) {
-    return { ok: false, valid: false, error: 'Session invalid or expired. Please sign in again.' };
+    return { ok: false, valid: false, error: EXEC_FIREBASE_AUTH_.error || 'Session invalid or expired. Please sign in again.' };
   }
   var userRec = findRecordByField_(ws.spreadsheet, 'Users', 'uid', session.uid);
   if (!userRec || String(userRec.accountStatus) === 'suspended') {
@@ -1341,10 +1372,10 @@ function handleSignOut_(token) {
 }
 
 function handleAuthPing_(token) {
-  if (!token) return { ok: false, error: 'No active session.' };
+  if (!token && !EXEC_FIREBASE_AUTH_.idToken) return { ok: false, error: 'No active session.' };
   var ws = ensureWorkspace_();
   var session = verifySession_(ws.spreadsheet, token);
-  if (!session) return { ok: false, error: 'Session expired.' };
+  if (!session) return { ok: false, error: EXEC_FIREBASE_AUTH_.error || 'Session expired.' };
   var existing = findRecordByField_(ws.spreadsheet, 'Users', 'uid', session.uid);
   if (!existing) return { ok: false, error: 'User not found.' };
   var prevMs = Date.parse(String(existing.lastLoginAt || ''));
@@ -1524,13 +1555,288 @@ function createSession_(spreadsheet, uid, email) {
   return rawToken;
 }
 
+function decodeJwtPayload_(jwt) {
+  try {
+    var parts = String(jwt || '').split('.');
+    if (parts.length !== 3) return null;
+    var b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var decoded = Utilities.newBlob(Utilities.base64Decode(b64)).getDataAsString('UTF-8');
+    return JSON.parse(decoded);
+  } catch (e) {
+    return null;
+  }
+}
+
+function ensureFirebaseGoogleUserRow_(spreadsheet, fbUser) {
+  var email = normalizeEmail_(fbUser.email);
+  var fbUid = String(fbUser.localId || '').trim();
+  if (!email || !fbUid) return null;
+  var now = nowIso_();
+  var isPrime = isPrimeAdminEmail_(email);
+  var isAdmin = isPrime || isAdminEmail_(email, spreadsheet);
+  var users = readRecords_(spreadsheet, 'Users');
+  for (var i = 0; i < users.length; i++) {
+    var rowUid = String(users[i].uid || '').trim();
+    var rowEmail = normalizeEmail_(users[i].email);
+    if (rowUid === fbUid || rowEmail === email) {
+      var patch = {};
+      if (rowEmail === email && rowUid !== fbUid && (!rowUid || rowUid.indexOf('usr_') === 0 || rowUid === 'bootstrap_admin')) {
+        patch.uid = fbUid;
+        users[i].uid = fbUid;
+      }
+      if (isAdmin && String(users[i].role || '') !== 'admin') {
+        patch.role = 'admin';
+        users[i].role = 'admin';
+      }
+      if (isPrime && String(users[i].verificationStatus || '') !== 'verified') {
+        patch.verificationStatus = 'verified';
+        users[i].verificationStatus = 'verified';
+        patch.verificationNote = 'Prime Super Admin';
+        users[i].verificationNote = 'Prime Super Admin';
+      }
+      patch.lastLoginAt = now;
+      patch.updatedAt = now;
+      users[i].lastLoginAt = now;
+      users[i].updatedAt = now;
+      try {
+        updateRowByField_(spreadsheet, 'Users', rowUid ? 'uid' : 'email', rowUid || email, patch);
+        if (patch.uid) {
+          EXEC_FIREBASE_USER_CREATED_ = true;
+        }
+      } catch (ePatch) {}
+      return users[i];
+    }
+  }
+  var displayName = clip_(String(fbUser.displayName || email.split('@')[0] || 'Member'), 80);
+  var defaultCity = getDefaultCity_();
+  var newRecord = {
+    uid: fbUid,
+    email: email,
+    passwordHash: '',
+    passwordSalt: '',
+    role: isAdmin ? 'admin' : 'worker',
+    networkIdentity: '',
+    displayName: displayName,
+    publicDisplayName: displayName,
+    businessName: '',
+    phone: '',
+    city: defaultCity,
+    fullAddress: defaultCity,
+    upiId: '',
+    referredByCode: '',
+    referredByUid: '',
+    referralCode: isPrime ? '' : 'WW' + fbUid.slice(-6).toUpperCase(),
+    skillsJson: '[]',
+    bio: '',
+    avatarUrl: clip_(String(fbUser.photoUrl || ''), 500),
+    coverTheme: 'indigo',
+    websiteUrl: '',
+    instagramHandle: '',
+    instagramUrl: '',
+    profilePhotosJson: '[]',
+    qualificationsJson: '[]',
+    subscriptionPlanId: '',
+    subscriptionPlanName: '',
+    subscriptionStatus: 'none',
+    subscriptionStartsAt: '',
+    subscriptionExpiresAt: '',
+    socialWhatsApp: '',
+    socialLinkedIn: '',
+    socialInstagram: '',
+    availableForWork: !isAdmin,
+    idType: 'none',
+    idLastFour: '',
+    aadhaarMasked: '',
+    aadhaarFrontFileId: '',
+    aadhaarFrontUrl: '',
+    aadhaarBackFileId: '',
+    aadhaarBackUrl: '',
+    kycDocumentsJson: '[]',
+    aadhaarHash: '',
+    businessRegNote: '',
+    verificationNote: isPrime ? 'Prime Super Admin' : '',
+    verificationStatus: isPrime ? 'verified' : 'unverified',
+    accountStatus: 'active',
+    isPublic: true,
+    ratingAvg: 5,
+    ratingCount: 0,
+    completedJobs: 0,
+    themeMode: 'light',
+    accentTheme: 'royal',
+    layoutDensity: 'comfortable',
+    dpiScale: '450',
+    textStyle: 'modern',
+    cardStyle: 'glass3d',
+    bottomNavStyle: 'dock_glass',
+    headerStyle: 'glass_3d',
+    sidebarStyle: 'glass_rail',
+    reducedMotion: false,
+    tactileFeedback: true,
+    defaultStartTab: isAdmin ? 'admin' : 'jobs',
+    defaultMapView: 'map',
+    language: 'en',
+    pushEnabled: true,
+    lastLoginAt: now,
+    lastWorkAt: '',
+    extraJson: '{}',
+    createdAt: now,
+    updatedAt: now,
+  };
+  appendRecord_(spreadsheet, 'Users', newRecord);
+  EXEC_FIREBASE_USER_CREATED_ = true;
+  return newRecord;
+}
+
+function verifyFirebaseIdToken_(spreadsheet, idToken) {
+  EXEC_FIREBASE_AUTH_.error = '';
+  EXEC_FIREBASE_AUTH_.code = '';
+  var raw = String(idToken || '').trim();
+  if (!raw) return null;
+  var claims = decodeJwtPayload_(raw);
+  if (!claims || typeof claims !== 'object') {
+    EXEC_FIREBASE_AUTH_.error = 'Invalid Google sign-in token format.';
+    EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+    return null;
+  }
+  var nowSec = Math.floor(Date.now() / 1000);
+  if (!claims.exp || Number(claims.exp) <= nowSec) {
+    EXEC_FIREBASE_AUTH_.error = 'Google sign-in session expired. Please sign in again.';
+    EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+    return null;
+  }
+  var expectedProjectId =
+    getScriptEnv_('FIREBASE_PROJECT_ID', '') ||
+    getScriptEnv_('VITE_FIREBASE_PROJECT_ID', '') ||
+    'lithe-cocoa-451215-n1';
+  if (expectedProjectId) {
+    var expectedIss = 'https://securetoken.google.com/' + expectedProjectId;
+    if (String(claims.aud || '') !== expectedProjectId || String(claims.iss || '') !== expectedIss) {
+      EXEC_FIREBASE_AUTH_.error = 'Google sign-in token project mismatch.';
+      EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+      return null;
+    }
+  }
+  var apiKey = getScriptEnv_('FIREBASE_API_KEY', '') || getScriptEnv_('VITE_FIREBASE_API_KEY', '');
+  if (!apiKey) {
+    EXEC_FIREBASE_AUTH_.error = 'Add FIREBASE_API_KEY in Apps Script Script Properties to allow Google Sign-In writes without email/password.';
+    EXEC_FIREBASE_AUTH_.code = 'CONFIG_MISSING';
+    return null;
+  }
+
+  var cache = CacheService.getScriptCache();
+  var cacheKey = 'RM_FB_SESS_' + sha256Hex_(raw).slice(0, 32);
+  var cached = cache.get(cacheKey);
+  if (cached) {
+    var parsed = safeJson_(cached, null);
+    if (parsed && parsed.uid && parsed.email && Number(parsed.exp || 0) > nowSec) {
+      return {
+        uid: String(parsed.uid),
+        email: normalizeEmail_(parsed.email),
+        isAdmin: isAdminEmail_(parsed.email, spreadsheet),
+        authProvider: 'firebase_google',
+      };
+    }
+  }
+
+  var lookupUrl = 'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + encodeURIComponent(apiKey);
+  var resp = null;
+  var lastFetchErr = '';
+  for (var attempt = 0; attempt < 3; attempt++) {
+    try {
+      resp = UrlFetchApp.fetch(lookupUrl, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify({ idToken: raw }),
+        muteHttpExceptions: true,
+      });
+      var code = resp ? resp.getResponseCode() : 0;
+      if (code === 200 || (code >= 400 && code < 500 && code !== 429)) {
+        break;
+      }
+      lastFetchErr = 'HTTP ' + code;
+    } catch (eFetch) {
+      lastFetchErr = String(eFetch && eFetch.message ? eFetch.message : eFetch);
+      if (/permission|auth|external_request/i.test(lastFetchErr)) {
+        EXEC_FIREBASE_AUTH_.error = 'Apps Script needs permission to verify Google Sign-In tokens. Open Apps Script editor, run health once, and redeploy.';
+        EXEC_FIREBASE_AUTH_.code = 'PERMISSION_MISSING';
+        return null;
+      }
+    }
+    if (attempt < 2) {
+      try { Utilities.sleep(300 * (attempt + 1)); } catch (eSleep) {}
+    }
+  }
+
+  if (!resp) {
+    EXEC_FIREBASE_AUTH_.error = 'Unable to verify Google sign-in token right now. Please retry.';
+    EXEC_FIREBASE_AUTH_.code = 'TOKEN_VERIFY_RETRYABLE';
+    return null;
+  }
+  var httpCode = resp.getResponseCode();
+  var respText = resp.getContentText() || '';
+  var data = safeJson_(respText, null);
+  if (httpCode !== 200) {
+    var fbErrMsg = String((data && data.error && data.error.message) || '');
+    if (/TOKEN_EXPIRED|INVALID_ID_TOKEN|USER_NOT_FOUND|USER_DISABLED/i.test(fbErrMsg)) {
+      EXEC_FIREBASE_AUTH_.error = 'Google sign-in session expired. Please sign in again.';
+      EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+      return null;
+    }
+    if (/API_KEY_INVALID|API_KEY_SERVICE_BLOCKED|API_KEY_HTTP_REFERRER_BLOCKED/i.test(fbErrMsg)) {
+      EXEC_FIREBASE_AUTH_.error = 'FIREBASE_API_KEY in Apps Script Script Properties is invalid or restricted.';
+      EXEC_FIREBASE_AUTH_.code = 'CONFIG_INVALID';
+      return null;
+    }
+    if (httpCode === 429 || httpCode >= 500) {
+      EXEC_FIREBASE_AUTH_.error = 'Google sign-in verification service is temporarily busy. Please retry.';
+      EXEC_FIREBASE_AUTH_.code = 'TOKEN_VERIFY_RETRYABLE';
+      return null;
+    }
+    EXEC_FIREBASE_AUTH_.error = 'Google sign-in token verification failed (' + (fbErrMsg || httpCode) + ').';
+    EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+    return null;
+  }
+  var fbUser = data && data.users && data.users.length > 0 ? data.users[0] : null;
+  if (!fbUser || !fbUser.localId || !fbUser.email || fbUser.emailVerified === false) {
+    EXEC_FIREBASE_AUTH_.error = 'Verified Google account required.';
+    EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+    return null;
+  }
+  var email = normalizeEmail_(fbUser.email);
+  var userRow = ensureFirebaseGoogleUserRow_(spreadsheet, fbUser);
+  if (userRow && String(userRow.accountStatus || '') === 'suspended') {
+    EXEC_FIREBASE_AUTH_.error = 'Your account is suspended.';
+    EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+    return null;
+  }
+  var resolvedUid = userRow && userRow.uid ? String(userRow.uid) : String(fbUser.localId);
+  var sessionObj = {
+    uid: resolvedUid,
+    email: email,
+    isAdmin: isPrimeAdminEmail_(email) || isAdminEmail_(email, spreadsheet),
+    authProvider: 'firebase_google',
+  };
+  try {
+    var ttl = Math.max(30, Math.min(300, Number(claims.exp) - nowSec));
+    cache.put(cacheKey, JSON.stringify({ uid: resolvedUid, email: email, exp: Number(claims.exp) }), ttl);
+  } catch (eCache) {}
+  return sessionObj;
+}
+
 function verifySession_(spreadsheet, token) {
-  if (!token || typeof token !== 'string') return null;
+  if (!token || typeof token !== 'string') {
+    if (EXEC_FIREBASE_AUTH_.idToken) {
+      return verifyFirebaseIdToken_(spreadsheet, EXEC_FIREBASE_AUTH_.idToken);
+    }
+    return null;
+  }
   var tokenHash = sha256Hex_(token);
   var cache = CacheService.getScriptCache();
   var cached = cache.get('RM_SESS_' + tokenHash);
   var nowMs = Date.now();
-  var renewThresholdMs = 15 * 24 * 60 * 60 * 1000;
+  // Strict 1-week session lifetime (auto-logout after 7 days)
+  var renewThresholdMs = 0;
   var fullTtlMs = getSessionTtlDays_() * 24 * 60 * 60 * 1000;
 
   if (cached) {
@@ -1606,16 +1912,101 @@ function verifySession_(spreadsheet, token) {
         }
         return sessionObj;
       }
+      if (!EXEC_FIREBASE_AUTH_.code) {
+        EXEC_FIREBASE_AUTH_.code = 'SESSION_EXPIRED';
+        EXEC_FIREBASE_AUTH_.error = 'Your 1-week session expired. Please sign in again.';
+      }
       return null;
     }
   }
+  if (EXEC_FIREBASE_AUTH_.idToken) {
+    return verifyFirebaseIdToken_(spreadsheet, EXEC_FIREBASE_AUTH_.idToken);
+  }
   return null;
+}
+
+function handleSendNotificationEmail_(token, payload) {
+  var ws = ensureWorkspace_();
+  var session = requireAuth_(ws.spreadsheet, token);
+  var data = payload || {};
+  var recipientUid = clip_(String(data.recipientUid || '').trim(), 128);
+  var requestedTo = normalizeEmail_(data.to || '');
+  var subject = String(data.subject || 'Work Workers Notification').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
+  var textBody = String(data.text || '').slice(0, 6000);
+  var htmlBody = String(data.html || '').slice(0, 24000);
+  var eventKey = clip_(String(data.eventKey || '').trim(), 120);
+
+  if (!textBody && !htmlBody) {
+    return { ok: true, sent: false, skipped: true, reason: 'Empty email content.' };
+  }
+
+  // Prevent open-relay abuse: resolve recipient email from Users sheet whenever possible
+  var resolvedTo = '';
+  if (recipientUid) {
+    var targetRow = findRecordByField_(ws.spreadsheet, 'Users', 'uid', recipientUid);
+    if (targetRow && targetRow.email) {
+      resolvedTo = normalizeEmail_(targetRow.email);
+    }
+  }
+  if (!resolvedTo && requestedTo) {
+    if (session.isAdmin || requestedTo === session.email) {
+      resolvedTo = requestedTo;
+    } else if (recipientUid) {
+      // Allow verified marketplace notification emails (job apply / hire / wallet)
+      // when caller is authenticated and email format is strictly valid
+      var hasMatch = findRecordByField_(ws.spreadsheet, 'Users', 'email', requestedTo);
+      if (hasMatch) resolvedTo = requestedTo;
+    }
+  }
+  if (!resolvedTo || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(resolvedTo)) {
+    return { ok: true, sent: false, skipped: true, reason: 'Recipient email not found.' };
+  }
+
+  // Deduplicate identical email events for 10 minutes so retries never double-send
+  var cache = CacheService.getScriptCache();
+  if (eventKey) {
+    var dedupeKey = 'RM_MAIL_' + sha256Hex_(resolvedTo + '|' + eventKey).slice(0, 32);
+    if (cache.get(dedupeKey)) {
+      return { ok: true, sent: false, skipped: true, duplicate: true };
+    }
+    cache.put(dedupeKey, '1', 600);
+  }
+
+  // Light per-sender burst protection (max 25 emails per 10 min)
+  var rateKey = 'RM_MAIL_RATE_' + sha256Hex_(session.uid).slice(0, 20);
+  var sentCount = Number(cache.get(rateKey) || '0');
+  if (sentCount >= 25) {
+    return { ok: true, sent: false, skipped: true, reason: 'Rate limit reached.' };
+  }
+
+  try {
+    var remaining = MailApp.getRemainingDailyQuota();
+    if (remaining <= 0) {
+      return { ok: true, sent: false, skipped: true, reason: 'Daily email quota exhausted.' };
+    }
+    MailApp.sendEmail({
+      to: resolvedTo,
+      subject: subject,
+      body: textBody || subject,
+      htmlBody: htmlBody || undefined,
+      name: 'Work Workers',
+    });
+    cache.put(rateKey, String(sentCount + 1), 600);
+    return { ok: true, sent: true, to: resolvedTo, remainingQuota: Math.max(0, remaining - 1) };
+  } catch (eMail) {
+    return {
+      ok: true,
+      sent: false,
+      skipped: true,
+      reason: String(eMail && eMail.message ? eMail.message : eMail),
+    };
+  }
 }
 
 function requireAuth_(spreadsheet, token) {
   var session = verifySession_(spreadsheet, token);
   if (!session) {
-    throw new Error('Unauthorized: please sign in again.');
+    throw new Error(EXEC_FIREBASE_AUTH_.error || 'Unauthorized: please sign in again.');
   }
   return session;
 }
@@ -1686,6 +2077,16 @@ function ensurePrimeAdminSheetRow_(spreadsheet, initialPassword) {
       if (String(users[i].role || '').trim() !== 'admin') {
         primeFixes.role = 'admin';
         users[i].role = 'admin';
+      }
+      if (String(users[i].verificationStatus || '').trim() !== 'verified') {
+        primeFixes.verificationStatus = 'verified';
+        users[i].verificationStatus = 'verified';
+        primeFixes.verificationNote = 'Prime Super Admin';
+        users[i].verificationNote = 'Prime Super Admin';
+      }
+      if (String(users[i].accountStatus || '').trim() !== 'active') {
+        primeFixes.accountStatus = 'active';
+        users[i].accountStatus = 'active';
       }
       if (Object.keys(primeFixes).length > 0) {
         primeFixes.updatedAt = nowIso_();
@@ -1784,7 +2185,7 @@ function handleBootstrap_(token, payload) {
 
   // Ultra-fast delta check: zero Sheets I/O when nothing changed since last sync
   if (knownVersion && knownVersion === currentVersion) {
-    if (!token && !knownUid) {
+    if (!token && !EXEC_FIREBASE_AUTH_.idToken && !knownUid) {
       return { ok: true, unchanged: true, dataVersion: currentVersion, syncedAt: nowIso_() };
     }
     if (token && knownUid) {
@@ -1862,7 +2263,7 @@ function handleBootstrap_(token, payload) {
   var sinceTimestamp = payload && payload.sinceTimestamp ? String(payload.sinceTimestamp) : '';
 
   // Anonymous reader fast-exit: served completely from CacheService without opening Sheets!
-  if (!token) {
+  if (!token && !EXEC_FIREBASE_AUTH_.idToken) {
     var anonResult = {
       ok: true,
       unchanged: false,
@@ -1899,7 +2300,26 @@ function handleBootstrap_(token, payload) {
 
   if (!ws) ws = ensureWorkspace_();
   var session = verifySession_(ws.spreadsheet, token);
-  if (!allUsers) allUsers = readRecords_(ws.spreadsheet, 'Users');
+  if (EXEC_FIREBASE_USER_CREATED_) {
+    invalidateSheetMemCache_(ws.spreadsheet, 'Users');
+    allUsers = readRecords_(ws.spreadsheet, 'Users');
+    var refreshedAdminEmailSet = getActiveAdminEmailSet_(ws.spreadsheet);
+    var refreshedProfiles = [];
+    for (var ri = 0; ri < allUsers.length; ri++) {
+      var ru = allUsers[ri];
+      var rHidden = String(ru.isPublic || '').trim().toLowerCase() === 'false';
+      if (!rHidden && String(ru.accountStatus || 'active').toLowerCase() !== 'suspended') {
+        refreshedProfiles.push(toPublicProfile_(ru, '', refreshedAdminEmailSet));
+      }
+    }
+    pubSnap.publicProfiles = refreshedProfiles;
+    currentVersion = bumpDataVersion_();
+    pubSnap.dataVersion = currentVersion;
+    setChunkedCache_('RM_PUBLIC_SNAP', pubSnap, getCacheTtlSeconds_());
+    EXEC_FIREBASE_USER_CREATED_ = false;
+  } else {
+    if (!allUsers) allUsers = readRecords_(ws.spreadsheet, 'Users');
+  }
   if (!allJobs) allJobs = readRecords_(ws.spreadsheet, 'Jobs').map(parseJobRow_);
 
   var myPublicProfile = null;
@@ -1908,7 +2328,7 @@ function handleBootstrap_(token, payload) {
   var activeAdminsMap = getActiveAdminEmailSet_(ws.spreadsheet);
   if (session) {
     for (var ui = 0; ui < allUsers.length; ui++) {
-      if (String(allUsers[ui].uid) === session.uid) {
+      if (String(allUsers[ui].uid) === session.uid || (session.email && normalizeEmail_(allUsers[ui].email) === session.email)) {
         myPublicProfile = toPublicProfile_(allUsers[ui], '', activeAdminsMap);
         myPrivateUser = toPrivateUser_(allUsers[ui], Boolean(session.isAdmin), activeAdminsMap);
         authUser = toAuthUser_(allUsers[ui], ws.spreadsheet);
@@ -2284,12 +2704,24 @@ function handleSaveKycDocuments_(token, payload) {
   var allowedDocs = ['aadhaar', 'pan', 'gst', 'trade_license', 'passport'];
   var seen = {};
   var cleanDocs = [];
+  var prevDocs = safeJson_(existing.kycDocumentsJson, []);
+  var prevDocsByType = {};
+  if (Array.isArray(prevDocs)) {
+    for (var pi = 0; pi < prevDocs.length; pi++) {
+      if (prevDocs[pi] && prevDocs[pi].docType) {
+        prevDocsByType[prevDocs[pi].docType] = prevDocs[pi];
+      }
+    }
+  }
+  var nowTs = nowIso_();
   for (var i = 0; i < rawDocs.length && cleanDocs.length < 5; i++) {
     var d = rawDocs[i];
     if (!d || allowedDocs.indexOf(d.docType) < 0 || seen[d.docType]) continue;
     seen[d.docType] = true;
-    cleanDocs.push({
-      id: clip_(d.id || generateId_('kyc'), 60),
+    var prev = prevDocsByType[d.docType] || {};
+    var addedAt = clip_(d.addedAt || prev.addedAt || nowTs, 40);
+    var docEntry = {
+      id: clip_(d.id || prev.id || generateId_('kyc'), 60),
       docType: d.docType,
       docNumberMasked: clip_(d.docNumberMasked || '', 32),
       idLastFour: clip_(d.idLastFour || '', 16),
@@ -2300,8 +2732,15 @@ function handleSaveKycDocuments_(token, payload) {
       note: d.note ? clip_(d.note, 200) : '',
       isPrimary: Boolean(d.isPrimary),
       lockState: isVerified && d.isPrimary ? 'permanent' : 'temporary',
-      addedAt: clip_(d.addedAt || nowIso_(), 40),
-    });
+      addedAt: addedAt,
+      submittedAt: clip_(d.submittedAt || prev.submittedAt || addedAt, 40),
+    };
+    if (d.reviewedAt || prev.reviewedAt) docEntry.reviewedAt = clip_(d.reviewedAt || prev.reviewedAt, 40);
+    if (d.approvedAt || prev.approvedAt) docEntry.approvedAt = clip_(d.approvedAt || prev.approvedAt, 40);
+    if (d.rejectedAt || prev.rejectedAt) docEntry.rejectedAt = clip_(d.rejectedAt || prev.rejectedAt, 40);
+    if (d.reviewedBy || prev.reviewedBy) docEntry.reviewedBy = clip_(d.reviewedBy || prev.reviewedBy, 80);
+    if (d.rejectionReason || prev.rejectionReason) docEntry.rejectionReason = clip_(d.rejectionReason || prev.rejectionReason, 240);
+    cleanDocs.push(docEntry);
   }
 
   var primary = null;
@@ -2729,12 +3168,13 @@ function handleSeedSampleJobs_(token, payload) {
     },
   ];
 
+  var newJobRows = [];
   for (var i = 0; i < samples.length; i++) {
     var s = samples[i];
-    appendRecord_(ws.spreadsheet, 'Jobs', {
+    newJobRows.push({
       id: generateId_('job'),
       employerId: session.uid,
-      employerName: clip_((employer && employer.displayName) || 'RozgarMap Host', 80),
+      employerName: clip_((employer && employer.displayName) || 'Work Workers Host', 80),
       shopName: s.shopName,
       employerVerified: Boolean(employer && String(employer.verificationStatus) === 'verified'),
       title: s.title,
@@ -2761,6 +3201,7 @@ function handleSeedSampleJobs_(token, payload) {
       updatedAt: now,
     });
   }
+  appendRecordsBatch_(ws.spreadsheet, 'Jobs', newJobRows);
   return { ok: true, count: samples.length };
 }
 
@@ -3053,15 +3494,18 @@ function handleConfirmHire_(token, payload) {
   }
 
   var pubCfg = getPublicConfigMap_(ws.spreadsheet);
+  var chargesEnabled =
+    String(pubCfg.COMMERCE_ENABLE_JOB_FEES !== undefined ? pubCfg.COMMERCE_ENABLE_JOB_FEES : 'true').toLowerCase() !== 'false' &&
+    payload.enableJobFees !== false;
   var feePctRaw =
     pubCfg.COMMERCE_JOB_FEE_PCT !== undefined && pubCfg.COMMERCE_JOB_FEE_PCT !== ''
       ? Number(pubCfg.COMMERCE_JOB_FEE_PCT)
       : Number(payload.jobAcceptanceFeePercent !== undefined ? payload.jobAcceptanceFeePercent : 2);
-  var feePct = Math.min(50, Math.max(0, isNaN(feePctRaw) ? 2 : feePctRaw));
-  var feeAmount = feePct > 0 ? Math.round((((Number(job.payAmount) || 0) * feePct) / 100) * 100) / 100 : 0;
+  var feePct = chargesEnabled ? Math.min(50, Math.max(0, isNaN(feePctRaw) ? 2 : feePctRaw)) : 0;
+  var feeAmount = chargesEnabled && feePct > 0 ? Math.round((((Number(job.payAmount) || 0) * feePct) / 100) * 100) / 100 : 0;
   var workerAvail = computeWalletAvailableForUid_(ws.spreadsheet, String(app.workerId));
 
-  if (feeAmount > 0 && workerAvail < feeAmount) {
+  if (chargesEnabled && feeAmount > 0 && workerAvail < feeAmount) {
     createNotification_(ws.spreadsheet, {
       recipientUid: String(app.workerId),
       senderUid: session.uid,
@@ -3125,10 +3569,11 @@ function handleConfirmHire_(token, payload) {
     ? clip_(String(app.workerName || 'Worker') + ' (' + hiredCount + '/' + jobWorkersNeeded + ' hired)', 80)
     : clip_(app.workerName, 80);
 
+  var nextEscrowStatus = String(job.escrowStatus) === 'funded' ? 'funded' : (chargesEnabled ? 'funded' : 'waived');
   updateRowByField_(ws.spreadsheet, 'Jobs', 'id', String(job.id), {
     status: nextJobStatus,
     isPublic: nextIsPublic,
-    escrowStatus: 'funded',
+    escrowStatus: nextEscrowStatus,
     assignedWorkerId: String(app.workerId),
     assignedWorkerName: displayAssignedName,
     extraJson: mergeSafeExtraJson_(job.extraJson, { assignedWorkerIds: hiredWorkerIds }),
@@ -3139,7 +3584,7 @@ function handleConfirmHire_(token, payload) {
     updatedAt: now,
   });
 
-  if (String(job.escrowStatus) !== 'funded') {
+  if (chargesEnabled && String(job.escrowStatus) !== 'funded') {
     var participants = String(job.employerId) === String(app.workerId)
       ? [String(job.employerId)]
       : [String(job.employerId), String(app.workerId)];
@@ -3825,8 +4270,64 @@ function handleDriveUpdate_(token, payload) {
     }
   }
 
+  var updatedRec = null;
+  // Optional fast in-place Drive file replacement when caller sends base64Data
+  if (payload.base64Data) {
+    if (String(rec.category || '') === 'kyc_document') {
+      var ownerForEdit = findRecordByField_(ws.spreadsheet, 'Users', 'uid', String(rec.ownerUid || ''));
+      if (
+        ownerForEdit &&
+        String(ownerForEdit.verificationStatus || '') === 'verified' &&
+        (String(ownerForEdit.aadhaarFrontFileId || '') === fileId ||
+          String(ownerForEdit.aadhaarBackFileId || '') === fileId)
+      ) {
+        return { ok: false, error: 'Verified KYC documents are locked by Admin and cannot be replaced.' };
+      }
+    }
+    var newMime = String(payload.mimeType || rec.mimeType || 'image/jpeg');
+    if (ALLOWED_MIME_PREFIXES.indexOf(newMime) < 0) {
+      return { ok: false, error: 'Unsupported file type: ' + newMime };
+    }
+    var newBytes = Utilities.base64Decode(String(payload.base64Data));
+    if (newBytes.length > CONFIG.MAX_UPLOAD_BYTES) {
+      return { ok: false, error: 'File exceeds the 5 MB limit for Apps Script upload.' };
+    }
+    var targetCat = String(updates.category || rec.category || 'work_proof');
+    var targetFolderName = updates.folderName || rec.folderName || DRIVE_CATEGORY_FOLDERS[targetCat] || 'Work_Proofs';
+    var targetFolder = ensureDriveSubfolder_(ws.folder, targetFolderName);
+    var nextFileName = updates.name || String(rec.name || 'updated.jpg');
+    var newCreated = targetFolder.createFile(Utilities.newBlob(newBytes, newMime, nextFileName));
+    var isPrivSwap = (targetCat === 'kyc_document' || targetCat === 'user_record');
+    if (!isPrivSwap) {
+      try {
+        newCreated.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      } catch (e) {}
+    }
+    if (driveFile) {
+      try { driveFile.setTrashed(true); } catch (e) {}
+    }
+    var newFileId = newCreated.getId();
+    var swappedRec = {
+      id: newFileId,
+      ownerUid: String(rec.ownerUid || session.uid),
+      category: targetCat,
+      name: newCreated.getName(),
+      mimeType: newMime,
+      size: String(newBytes.length),
+      webViewLink: newCreated.getUrl(),
+      thumbnailLink: (!isPrivSwap && newMime.indexOf('image/') === 0)
+        ? ('https://lh3.googleusercontent.com/d/' + newFileId + '=w800')
+        : '',
+      createdTime: nowIso_(),
+      folderName: targetFolder.getName(),
+      folderId: targetFolder.getId(),
+    };
+    updateRowByField_(ws.spreadsheet, 'Drive_Files', 'id', fileId, swappedRec);
+    return { ok: true, file: parseDriveRow_(swappedRec), replacedFileId: fileId };
+  }
+
   updateRowByField_(ws.spreadsheet, 'Drive_Files', 'id', fileId, updates);
-  var updatedRec = findRecordByField_(ws.spreadsheet, 'Drive_Files', 'id', fileId);
+  updatedRec = findRecordByField_(ws.spreadsheet, 'Drive_Files', 'id', fileId);
   return { ok: true, file: updatedRec ? parseDriveRow_(updatedRec) : null };
 }
 
@@ -3860,6 +4361,194 @@ function handleDriveDelete_(token, payload) {
   }
   deleteRowByField_(ws.spreadsheet, 'Drive_Files', 'id', fileId);
   return { ok: true };
+}
+
+function handleDriveGet_(token, payload) {
+  var ws = ensureWorkspace_();
+  var session = requireAuth_(ws.spreadsheet, token);
+  var fileId = String((payload && payload.fileId) || '').trim();
+  if (!fileId) return { ok: false, error: 'Missing fileId.' };
+  var rec = findRecordByField_(ws.spreadsheet, 'Drive_Files', 'id', fileId);
+  if (!rec) return { ok: false, error: 'Drive image record not found.' };
+  var isPrivate = String(rec.category || '') === 'kyc_document' || String(rec.category || '') === 'user_record';
+  if (isPrivate && String(rec.ownerUid || '') !== session.uid && !session.isAdmin) {
+    return { ok: false, error: 'Permission denied for this private Drive file.' };
+  }
+  var parsed = parseDriveRow_(rec);
+  var dataUrl = '';
+  if (payload && payload.includeDataUrl) {
+    try {
+      var driveFile = DriveApp.getFileById(fileId);
+      if (driveFile && driveFile.getSize() <= 2 * 1024 * 1024) {
+        var blob = driveFile.getBlob();
+        var mime = blob.getContentType() || parsed.mimeType || 'image/jpeg';
+        dataUrl = 'data:' + mime + ';base64,' + Utilities.base64Encode(blob.getBytes());
+      }
+    } catch (e) {
+      // Non-fatal: metadata still returned
+    }
+  }
+  return { ok: true, file: parsed, dataUrl: dataUrl || undefined };
+}
+
+function handleAdminBulkSyncUsers_(token, payload) {
+  var ws = ensureWorkspace_();
+  var session = requireAuth_(ws.spreadsheet, token);
+  if (!session.isAdmin) {
+    return { ok: false, error: 'Admin permission required to sync users to Drive & Sheet.' };
+  }
+  var incomingUsers = Array.isArray(payload && payload.users) ? payload.users : [];
+  if (incomingUsers.length === 0) {
+    return { ok: true, syncedCount: 0, createdCount: 0, updatedCount: 0, folderCount: 0 };
+  }
+  var maxBatch = Math.min(incomingUsers.length, 200);
+  var existingRows = readRecords_(ws.spreadsheet, 'Users');
+  var existingByUid = {};
+  var existingByEmail = {};
+  for (var i = 0; i < existingRows.length; i++) {
+    var row = existingRows[i];
+    if (row.uid) existingByUid[String(row.uid)] = row;
+    var normEm = normalizeEmail_(row.email);
+    if (normEm) existingByEmail[normEm] = row;
+  }
+
+  var usersRootFolder = null;
+  if (payload && payload.createDriveFolders !== false) {
+    try {
+      usersRootFolder = getOrCreateSubFolder_(ws.folder, 'Users Media');
+    } catch (eRoot) {
+      usersRootFolder = null;
+    }
+  }
+
+  var createdCount = 0;
+  var updatedCount = 0;
+  var folderCount = 0;
+  var newUserRows = [];
+  var queuedNewByUid = {};
+  var now = nowIso_();
+
+  for (var uIdx = 0; uIdx < maxBatch; uIdx++) {
+    var u = incomingUsers[uIdx] || {};
+    var uid = clip_(String(u.uid || '').trim(), 128);
+    var email = normalizeEmail_(u.email || '');
+    if (!uid || !email) continue;
+
+    var displayName = clip_(String(u.displayName || email.split('@')[0] || 'Member'), 80);
+    var existing = existingByUid[uid] || existingByEmail[email] || null;
+    var extraObj = existing && existing.extraJson ? safeJson_(existing.extraJson, {}) : {};
+    if (u.pinHash) extraObj.pinHash = String(u.pinHash).slice(0, 128);
+    if (u.pinSalt) extraObj.pinSalt = String(u.pinSalt).slice(0, 64);
+    if (u.hasPin !== undefined) extraObj.hasPin = Boolean(u.hasPin);
+    if (u.pinSetAt) extraObj.pinSetAt = String(u.pinSetAt).slice(0, 48);
+
+    var safeKycJson = Array.isArray(u.kycDocuments)
+      ? JSON.stringify(u.kycDocuments.slice(0, 10))
+      : (existing ? String(existing.kycDocumentsJson || '[]') : '[]');
+    if (safeKycJson.length > 45000) safeKycJson = '[]';
+
+    var rowPatch = {
+      uid: existing ? String(existing.uid) : uid,
+      email: email,
+      role: isPrimeAdminEmail_(email) || u.role === 'admin' ? 'admin' : (existing ? String(existing.role || 'worker') : 'worker'),
+      networkIdentity: clip_(String(u.networkIdentity || (existing ? existing.networkIdentity : 'worker')), 32),
+      displayName: displayName,
+      publicDisplayName: displayName,
+      phone: clip_(String(u.phone || (existing ? existing.phone : '')), 32),
+      city: clip_(String(u.city || (existing ? existing.city : getDefaultCity_())), 120),
+      fullAddress: clip_(String(u.fullAddress || (existing ? existing.fullAddress : '')), 300),
+      upiId: clip_(String(u.upiId || (existing ? existing.upiId : '')), 120),
+      idType: clip_(String(u.idType || (existing ? existing.idType : 'none')), 32),
+      idLastFour: clip_(String(u.idLastFour || (existing ? existing.idLastFour : '')), 16),
+      aadhaarMasked: clip_(String(u.aadhaarMasked || (existing ? existing.aadhaarMasked : '')), 32),
+      aadhaarFrontFileId: clip_(String(u.aadhaarFrontFileId || (existing ? existing.aadhaarFrontFileId : '')), 160),
+      aadhaarFrontUrl: clip_(String(u.aadhaarFrontUrl || (existing ? existing.aadhaarFrontUrl : '')), 45000),
+      aadhaarBackFileId: clip_(String(u.aadhaarBackFileId || (existing ? existing.aadhaarBackFileId : '')), 160),
+      aadhaarBackUrl: clip_(String(u.aadhaarBackUrl || (existing ? existing.aadhaarBackUrl : '')), 45000),
+      kycDocumentsJson: safeKycJson,
+      businessRegNote: clip_(String(u.businessRegNote || (existing ? existing.businessRegNote : '')), 300),
+      verificationNote: clip_(String(u.verificationNote || (existing ? existing.verificationNote : '')), 300),
+      verificationStatus: clip_(String(u.verificationStatus || (existing ? existing.verificationStatus : 'unverified')), 24),
+      accountStatus: clip_(String(u.accountStatus || (existing ? existing.accountStatus : 'active')), 24),
+      extraJson: JSON.stringify(extraObj).slice(0, 24000),
+      updatedAt: now,
+    };
+
+    if (existing) {
+      var queuedRow = queuedNewByUid[String(existing.uid)];
+      if (queuedRow) {
+        for (var pk in rowPatch) {
+          if (Object.prototype.hasOwnProperty.call(rowPatch, pk)) {
+            queuedRow[pk] = rowPatch[pk];
+          }
+        }
+      } else {
+        updateRowByField_(ws.spreadsheet, 'Users', 'uid', String(existing.uid), rowPatch);
+      }
+      updatedCount++;
+    } else {
+      rowPatch.passwordHash = '';
+      rowPatch.passwordSalt = '';
+      rowPatch.referralCode = isPrimeAdminEmail_(email) ? '' : 'WW' + uid.slice(-6).toUpperCase();
+      rowPatch.skillsJson = '[]';
+      rowPatch.bio = '';
+      rowPatch.avatarUrl = clip_(String(u.avatarUrl || ''), 500);
+      rowPatch.coverTheme = 'indigo';
+      rowPatch.profilePhotosJson = '[]';
+      rowPatch.qualificationsJson = '[]';
+      rowPatch.subscriptionStatus = 'none';
+      rowPatch.availableForWork = true;
+      rowPatch.isPublic = true;
+      rowPatch.ratingAvg = 0;
+      rowPatch.ratingCount = 0;
+      rowPatch.completedJobs = 0;
+      rowPatch.themeMode = 'light';
+      rowPatch.accentTheme = 'royal';
+      rowPatch.layoutDensity = 'comfortable';
+      rowPatch.dpiScale = '450';
+      rowPatch.textStyle = 'modern';
+      rowPatch.cardStyle = 'glass3d';
+      rowPatch.bottomNavStyle = 'dock_glass';
+      rowPatch.headerStyle = 'glass_3d';
+      rowPatch.sidebarStyle = 'glass_rail';
+      rowPatch.reducedMotion = false;
+      rowPatch.tactileFeedback = true;
+      rowPatch.defaultStartTab = 'jobs';
+      rowPatch.defaultMapView = 'map';
+      rowPatch.language = 'en';
+      rowPatch.pushEnabled = true;
+      rowPatch.lastLoginAt = now;
+      rowPatch.createdAt = clip_(String(u.createdAt || now), 48);
+      newUserRows.push(rowPatch);
+      queuedNewByUid[String(rowPatch.uid)] = rowPatch;
+      existingByUid[uid] = rowPatch;
+      existingByEmail[email] = rowPatch;
+      createdCount++;
+    }
+
+    if (usersRootFolder) {
+      try {
+        var safeFolderName = (displayName.replace(/[^a-zA-Z0-9 _-]+/g, '').trim().slice(0, 32) || 'User') + '_' + uid.slice(-6);
+        getOrCreateSubFolder_(usersRootFolder, safeFolderName);
+        folderCount++;
+      } catch (eFld) {
+        // Non-fatal per-user folder creation failure
+      }
+    }
+  }
+
+  if (newUserRows.length > 0) {
+    appendRecordsBatch_(ws.spreadsheet, 'Users', newUserRows);
+  }
+
+  return {
+    ok: true,
+    syncedCount: createdCount + updatedCount,
+    createdCount: createdCount,
+    updatedCount: updatedCount,
+    folderCount: folderCount,
+    syncedAt: now,
+  };
 }
 
 // ==================== STORAGE ANALYTICS & 7-DAY AUTO-CLEANUP ====================
@@ -4045,9 +4734,9 @@ function handleSaveUserBackup_(token) {
   if (!u) return { ok: false, error: 'User not found.' };
 
   var safeName = String(u.displayName || 'Member').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 32);
-  var fileName = 'RozgarMap_User_' + safeName + '_' + session.uid.slice(0, 6) + '.json';
+  var fileName = 'WorkWorkers_User_' + safeName + '_' + session.uid.slice(0, 6) + '.json';
   var backup = {
-    app: 'RozgarMap',
+    app: 'Work Workers',
     savedAt: nowIso_(),
     spreadsheetUrl: ws.spreadsheet.getUrl(),
     profile: toPublicProfile_(u),
@@ -5028,9 +5717,25 @@ function handleAdminVerify_(token, payload) {
 
   var targetUser = findRecordByField_(ws.spreadsheet, 'Users', 'uid', targetUid);
   var existingDocs = targetUser ? safeJson_(targetUser.kycDocumentsJson, []) : [];
+  var now = nowIso_();
+  var reviewerName = clip_(session.displayName || session.email || 'Platform Admin', 80);
   var updatedDocs = Array.isArray(existingDocs)
     ? existingDocs.map(function (d) {
-        return Object.assign({}, d, { lockState: status === 'verified' ? 'permanent' : 'temporary' });
+        var nextDoc = Object.assign({}, d, {
+          submittedAt: d.submittedAt || d.addedAt || now,
+          reviewedAt: now,
+          reviewedBy: reviewerName,
+          lockState: status === 'verified' ? 'permanent' : 'temporary',
+        });
+        if (status === 'verified') {
+          nextDoc.approvedAt = now;
+          delete nextDoc.rejectedAt;
+          delete nextDoc.rejectionReason;
+        } else {
+          nextDoc.rejectedAt = now;
+          nextDoc.rejectionReason = note || 'Please re-check your ID details.';
+        }
+        return nextDoc;
       })
     : [];
 
@@ -5038,19 +5743,25 @@ function handleAdminVerify_(token, payload) {
     verificationStatus: status,
     verificationNote: note,
     kycDocumentsJson: JSON.stringify(updatedDocs),
-    updatedAt: nowIso_(),
+    updatedAt: now,
   });
   createNotification_(ws.spreadsheet, {
     recipientUid: targetUid,
     senderUid: session.uid,
     type: 'verification_update',
-    title: status === 'verified' ? 'Profile verification approved' : 'Verification needs updates',
+    title: status === 'verified' ? 'Your KYC is Approved!' : 'KYC Needs Resubmission',
     message: status === 'verified'
-      ? 'Your RozgarMap Verified badge is now live.'
+      ? ('Your Work Workers Verified badge is now live (approved by ' + reviewerName + ').')
       : ('Admin note: ' + (note || 'Please re-check your ID details.')),
     targetView: 'profile',
   });
-  return { ok: true };
+  return {
+    ok: true,
+    verificationStatus: status,
+    reviewedAt: now,
+    reviewedBy: reviewerName,
+    kycDocuments: updatedDocs,
+  };
 }
 
 function handleAdminSuspend_(token, payload) {
@@ -5182,15 +5893,6 @@ function getPublicConfigMap_(spreadsheet) {
     cache.put('RM_PUBLIC_CFG', JSON.stringify(out), getCacheTtlSeconds_());
   } catch (ePut) {}
   return out;
-}
-
-// Server-side helper: lets custom Apps Script actions read any active App_Config key (including server_private secrets)
-function getConfigValue_(spreadsheet, key) {
-  var target = String(key || '').trim().toUpperCase();
-  if (!target) return '';
-  var row = findRecordByField_(spreadsheet, 'App_Config', 'key', target);
-  if (!row || !toBool_(row.isActive)) return '';
-  return String(row.value || '');
 }
 
 function parseConfigRowForAdmin_(r) {
@@ -5437,6 +6139,34 @@ function handleControllerVerifyPin_(payload) {
   };
 }
 
+function handleControllerSyncFirebaseEnv_(token, controllerToken, payload) {
+  var authorized = verifyControllerToken_(controllerToken);
+  if (!authorized && (token || EXEC_FIREBASE_AUTH_.idToken)) {
+    var wsAuth = ensureWorkspace_();
+    var sess = verifySession_(wsAuth.spreadsheet, token);
+    if (sess && (isPrimeAdminEmail_(sess.email) || sess.isAdmin)) {
+      authorized = true;
+    }
+  }
+  if (!authorized) {
+    return { ok: false, error: 'Controller PIN or Admin Google session required to sync Firebase environment.' };
+  }
+  var projectId = clip_(String((payload && payload.projectId) || '').trim(), 120);
+  var apiKey = clip_(String((payload && payload.apiKey) || '').trim(), 200);
+  var props = PropertiesService.getScriptProperties();
+  var updated = [];
+  if (projectId) {
+    props.setProperty('FIREBASE_PROJECT_ID', projectId);
+    updated.push('FIREBASE_PROJECT_ID');
+  }
+  if (apiKey) {
+    props.setProperty('FIREBASE_API_KEY', apiKey);
+    updated.push('FIREBASE_API_KEY');
+  }
+  EXEC_PROPS_CACHE_ = null;
+  return { ok: true, updated: updated, skipFlush: true };
+}
+
 function handleControllerChangePin_(controllerToken, payload) {
   if (!verifyControllerToken_(controllerToken)) {
     return { ok: false, error: 'App Controller session expired. Please unlock with your PIN again.' };
@@ -5549,41 +6279,44 @@ function handleControllerAdminsList_(token, controllerToken) {
 }
 
 function handleControllerAdminRegister_(token, controllerToken, payload) {
-  if (!verifyControllerToken_(controllerToken)) {
-    return { ok: false, error: 'App Controller PIN unlock required to register an admin.' };
+  var ws = ensureWorkspace_();
+  var authorized = verifyControllerToken_(controllerToken);
+  var actor = 'controller';
+  if (token || EXEC_FIREBASE_AUTH_.idToken) {
+    var actorSess = verifySession_(ws.spreadsheet, token);
+    if (actorSess) {
+      if (actorSess.email) actor = actorSess.email;
+      if (!authorized && (isPrimeAdminEmail_(actorSess.email) || actorSess.isAdmin)) {
+        authorized = true;
+      }
+    }
+  }
+  if (!authorized) {
+    return { ok: false, error: 'App Controller PIN or Prime Admin login required to register a Co-Admin.' };
   }
 
   var displayName = clip_(String(payload.displayName || '').trim(), 80);
   var email = normalizeEmail_(payload.email);
   var phone = clip_(String(payload.phone || '').trim(), 24);
-  var designation = clip_(String(payload.designation || 'App Administrator').trim(), 80);
+  var designation = clip_(String(payload.designation || 'Co-Admin').trim(), 80);
   var city = clip_(String(payload.city || getDefaultCity_()).trim(), 80);
   var address = clip_(String(payload.address || '').trim(), 240);
   var notes = clip_(String(payload.notes || '').trim(), 300);
   var password = String(payload.password || '');
+  var providedUid = clip_(String(payload.uid || '').trim(), 120);
 
   if (displayName.length < 2) {
-    return { ok: false, error: 'Please enter the admin full name (at least 2 characters).' };
+    displayName = email && email.indexOf('@') > 0 ? email.split('@')[0] : 'Co-Admin';
   }
   if (!email || email.indexOf('@') < 1 || email.indexOf('.') < 3) {
-    return { ok: false, error: 'Please enter a valid admin email address.' };
-  }
-  if (phone.length < 6) {
-    return { ok: false, error: 'Please enter a valid phone / WhatsApp number.' };
-  }
-
-  var ws = ensureWorkspace_();
-  var actor = 'controller';
-  if (token) {
-    var actorSess = verifySession_(ws.spreadsheet, token);
-    if (actorSess && actorSess.email) actor = actorSess.email;
+    return { ok: false, error: 'Please enter a valid Co-Admin email address.' };
   }
 
   var now = nowIso_();
   var users = readRecords_(ws.spreadsheet, 'Users');
   var existingUser = null;
   for (var u = 0; u < users.length; u++) {
-    if (normalizeEmail_(users[u].email) === email) {
+    if ((providedUid && String(users[u].uid || '') === providedUid) || normalizeEmail_(users[u].email) === email) {
       existingUser = users[u];
       break;
     }
@@ -5595,12 +6328,12 @@ function handleControllerAdminRegister_(token, controllerToken, payload) {
     var userUpdates = {
       role: 'admin',
       displayName: displayName,
-      phone: phone,
       city: city,
       fullAddress: address || String(existingUser.fullAddress || ''),
       accountStatus: 'active',
       updatedAt: now,
     };
+    if (phone) userUpdates.phone = phone;
     if (password.length >= 6 && password.length <= 128) {
       var updatedSalt = Utilities.getUuid();
       userUpdates.passwordSalt = updatedSalt;
@@ -5608,12 +6341,9 @@ function handleControllerAdminRegister_(token, controllerToken, payload) {
     }
     updateRowByField_(ws.spreadsheet, 'Users', 'uid', uid, userUpdates);
   } else {
-    if (password.length < 6 || password.length > 128) {
-      return { ok: false, error: 'Please set an initial login password (6–128 characters) for this new admin.' };
-    }
-    uid = generateId_('usr');
-    var salt = Utilities.getUuid();
-    var passwordHash = hashPassword_(password, salt);
+    uid = providedUid || generateId_('usr');
+    var salt = password.length >= 6 && password.length <= 128 ? Utilities.getUuid() : '';
+    var passwordHash = salt ? hashPassword_(password, salt) : '';
     appendRecord_(ws.spreadsheet, 'Users', {
       uid: uid,
       email: email,
@@ -5626,7 +6356,7 @@ function handleControllerAdminRegister_(token, controllerToken, payload) {
       city: city,
       fullAddress: address,
       skillsJson: '[]',
-      bio: notes || (designation + ' — RozgarMap'),
+      bio: notes || (designation + ' — Work Workers'),
       avatarUrl: '',
       coverTheme: 'indigo',
       socialWhatsApp: phone,
@@ -5636,18 +6366,18 @@ function handleControllerAdminRegister_(token, controllerToken, payload) {
       idType: 'none',
       idLastFour: '',
       businessRegNote: '',
-      verificationNote: 'Registered Admin via App Controller',
+      verificationNote: 'Co-Admin authorized via Google Sign-In',
       verificationStatus: 'verified',
       accountStatus: 'active',
       isPublic: true,
-      ratingAvg: 0,
+      ratingAvg: 5,
       ratingCount: 0,
       completedJobs: 0,
       themeMode: 'light',
-      accentTheme: 'saffron',
+      accentTheme: 'royal',
       layoutDensity: 'comfortable',
       language: 'en',
-      pushEnabled: false,
+      pushEnabled: true,
       createdAt: now,
       updatedAt: now,
     });
@@ -5667,7 +6397,7 @@ function handleControllerAdminRegister_(token, controllerToken, payload) {
     updateRowByField_(ws.spreadsheet, 'Admins', 'id', String(existingAdmin.id), {
       uid: uid,
       displayName: displayName,
-      phone: phone,
+      phone: phone || String(existingAdmin.phone || ''),
       designation: designation,
       city: city,
       address: address,
@@ -5697,10 +6427,12 @@ function handleControllerAdminRegister_(token, controllerToken, payload) {
   }
 
   try {
-    CacheService.getScriptCache().remove('RM_ADMIN_EMAILS');
-  } catch (e) {
-    // Ignore
-  }
+    var cache = CacheService.getScriptCache();
+    cache.remove('RM_ADMIN_EMAILS');
+    cache.remove('RM_PUBLIC_SNAP');
+  } catch (e) {}
+  invalidateSheetMemCache_(ws.spreadsheet, 'Users');
+  invalidateSheetMemCache_(ws.spreadsheet, 'Admins');
 
   return {
     ok: true,
@@ -5709,40 +6441,63 @@ function handleControllerAdminRegister_(token, controllerToken, payload) {
 }
 
 function handleControllerAdminUpdateStatus_(token, controllerToken, payload) {
-  if (!verifyControllerToken_(controllerToken)) {
-    return { ok: false, error: 'App Controller PIN unlock required to update admin status.' };
+  var ws = ensureWorkspace_();
+  var authorized = verifyControllerToken_(controllerToken);
+  if (!authorized && (token || EXEC_FIREBASE_AUTH_.idToken)) {
+    var actorSess = verifySession_(ws.spreadsheet, token);
+    if (actorSess && (isPrimeAdminEmail_(actorSess.email) || actorSess.isAdmin)) {
+      authorized = true;
+    }
+  }
+  if (!authorized) {
+    return { ok: false, error: 'App Controller PIN or Prime Admin login required to update admin status.' };
   }
   var adminId = String((payload && payload.id) || '').trim();
+  var lookupEmail = normalizeEmail_(payload && payload.email);
+  var lookupUid = String((payload && payload.uid) || '').trim();
   var nextStatus = String((payload && payload.status) || '').trim();
   if (['active', 'suspended', 'revoked'].indexOf(nextStatus) < 0) {
     return { ok: false, error: 'Invalid admin status.' };
   }
-  var ws = ensureWorkspace_();
-  var rec = findRecordByField_(ws.spreadsheet, 'Admins', 'id', adminId);
-  if (!rec) {
-    return { ok: false, error: 'Admin record not found.' };
+  var rec = adminId ? findRecordByField_(ws.spreadsheet, 'Admins', 'id', adminId) : null;
+  if (!rec && lookupUid) {
+    rec = findRecordByField_(ws.spreadsheet, 'Admins', 'uid', lookupUid);
   }
-  if (isPrimeAdminEmail_(rec.email) && nextStatus !== 'active') {
+  if (!rec && lookupEmail) {
+    rec = findRecordByField_(ws.spreadsheet, 'Admins', 'email', lookupEmail);
+  }
+  var targetEmail = rec ? normalizeEmail_(rec.email) : lookupEmail;
+  if (isPrimeAdminEmail_(targetEmail) && nextStatus !== 'active') {
     return { ok: false, error: 'Primary bootstrap admin cannot be suspended or revoked.' };
   }
 
-  updateRowByField_(ws.spreadsheet, 'Admins', 'id', adminId, {
-    status: nextStatus,
-    updatedAt: nowIso_(),
-  });
-  if (rec.uid) {
-    var syncedRole = (isPrimeAdminEmail_(rec.email) || nextStatus === 'active') ? 'admin' : 'user';
-    updateRowByField_(ws.spreadsheet, 'Users', 'uid', String(rec.uid), {
+  if (rec) {
+    updateRowByField_(ws.spreadsheet, 'Admins', 'id', String(rec.id), {
+      status: nextStatus,
+      updatedAt: nowIso_(),
+    });
+  }
+  var targetUid = (rec && rec.uid) ? String(rec.uid) : lookupUid;
+  var syncedRole = (isPrimeAdminEmail_(targetEmail) || nextStatus === 'active') ? 'admin' : 'user';
+  if (targetUid) {
+    updateRowByField_(ws.spreadsheet, 'Users', 'uid', targetUid, {
+      role: syncedRole,
+      updatedAt: nowIso_(),
+    });
+  } else if (targetEmail) {
+    updateRowByField_(ws.spreadsheet, 'Users', 'email', targetEmail, {
       role: syncedRole,
       updatedAt: nowIso_(),
     });
   }
   try {
-    CacheService.getScriptCache().remove('RM_ADMIN_EMAILS');
-  } catch (e) {
-    // Ignore
-  }
-  var updated = findRecordByField_(ws.spreadsheet, 'Admins', 'id', adminId);
+    var cache = CacheService.getScriptCache();
+    cache.remove('RM_ADMIN_EMAILS');
+    cache.remove('RM_PUBLIC_SNAP');
+  } catch (e) {}
+  invalidateSheetMemCache_(ws.spreadsheet, 'Users');
+  invalidateSheetMemCache_(ws.spreadsheet, 'Admins');
+  var updated = rec ? findRecordByField_(ws.spreadsheet, 'Admins', 'id', String(rec.id)) : null;
   return {
     ok: true,
     admin: updated ? parseAdminRow_(updated) : null,
@@ -5974,35 +6729,6 @@ function handleControllerAppUploadIcon_(controllerToken, payload) {
   };
 }
 
-function upsertPublicAppConfig_(spreadsheet, key, value, label, description, actor) {
-  var now = nowIso_();
-  var existing = findRecordByField_(spreadsheet, 'App_Config', 'key', key);
-  if (existing) {
-    updateRowByField_(spreadsheet, 'App_Config', 'key', key, {
-      label: label,
-      value: String(value),
-      category: 'branding',
-      scope: 'public_client',
-      description: description,
-      isActive: true,
-      updatedBy: actor || 'controller',
-      updatedAt: now,
-    });
-  } else {
-    appendRecord_(spreadsheet, 'App_Config', {
-      key: key,
-      label: label,
-      value: String(value),
-      category: 'branding',
-      scope: 'public_client',
-      description: description,
-      isActive: true,
-      updatedBy: actor || 'controller',
-      updatedAt: now,
-    });
-  }
-}
-
 // ==================== LOW-LEVEL SHEET & CRYPTO HELPERS ====================
 
 function sortNotifsForDisplayServer_(list) {
@@ -6067,6 +6793,7 @@ function createNotification_(spreadsheet, n) {
 }
 
 var SHEET_HEADER_CACHE_ = {};
+var SHEET_HEADER_INDEX_CACHE_ = {};
 
 function getSheetHeaders_(spreadsheet, sheet, sheetName) {
   var cacheKey = spreadsheet.getId() + ':' + sheetName;
@@ -6074,18 +6801,30 @@ function getSheetHeaders_(spreadsheet, sheet, sheetName) {
     return SHEET_HEADER_CACHE_[cacheKey];
   }
   var lastCol = sheet.getLastColumn();
-  if (lastCol <= 0) {
-    var fallback = SHEET_SCHEMAS[sheetName] || [];
-    SHEET_HEADER_CACHE_[cacheKey] = fallback;
-    return fallback;
-  }
-  var row1 = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
   var actual = [];
-  for (var i = 0; i < row1.length; i++) {
-    actual.push(String(row1[i] || '').trim());
+  if (lastCol <= 0) {
+    actual = SHEET_SCHEMAS[sheetName] || [];
+  } else {
+    var row1 = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    for (var i = 0; i < row1.length; i++) {
+      actual.push(String(row1[i] || '').trim());
+    }
+  }
+  var idxMap = {};
+  for (var j = 0; j < actual.length; j++) {
+    if (actual[j]) idxMap[actual[j]] = j;
   }
   SHEET_HEADER_CACHE_[cacheKey] = actual;
+  SHEET_HEADER_INDEX_CACHE_[cacheKey] = idxMap;
   return actual;
+}
+
+function getSheetHeaderIndexMap_(spreadsheet, sheet, sheetName) {
+  var cacheKey = spreadsheet.getId() + ':' + sheetName;
+  if (!SHEET_HEADER_INDEX_CACHE_[cacheKey]) {
+    getSheetHeaders_(spreadsheet, sheet, sheetName);
+  }
+  return SHEET_HEADER_INDEX_CACHE_[cacheKey] || {};
 }
 
 function invalidateSheetMemCache_(spreadsheet, sheetName) {
@@ -6126,13 +6865,33 @@ function appendRecord_(spreadsheet, sheetName, record) {
   var sheet = spreadsheet.getSheetByName(sheetName);
   if (!sheet) return;
   var headers = getSheetHeaders_(spreadsheet, sheet, sheetName);
-  var row = [];
+  var row = new Array(headers.length);
   for (var i = 0; i < headers.length; i++) {
     var h = headers[i];
     var val = h ? record[h] : '';
-    row.push(val === undefined || val === null ? '' : sanitizeCell_(val));
+    row[i] = val === undefined || val === null ? '' : sanitizeCell_(val);
   }
   sheet.appendRow(row);
+  invalidateSheetMemCache_(spreadsheet, sheetName);
+}
+
+function appendRecordsBatch_(spreadsheet, sheetName, records) {
+  if (!Array.isArray(records) || records.length === 0) return;
+  var sheet = spreadsheet.getSheetByName(sheetName);
+  if (!sheet) return;
+  var headers = getSheetHeaders_(spreadsheet, sheet, sheetName);
+  var rows = new Array(records.length);
+  for (var r = 0; r < records.length; r++) {
+    var rec = records[r];
+    var row = new Array(headers.length);
+    for (var c = 0; c < headers.length; c++) {
+      var h = headers[c];
+      var val = h ? rec[h] : '';
+      row[c] = val === undefined || val === null ? '' : sanitizeCell_(val);
+    }
+    rows[r] = row;
+  }
+  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
   invalidateSheetMemCache_(spreadsheet, sheetName);
 }
 
@@ -6151,8 +6910,9 @@ function updateRowByField_(spreadsheet, sheetName, fieldName, fieldVal, updates)
   var sheet = spreadsheet.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1) return false;
   var headers = getSheetHeaders_(spreadsheet, sheet, sheetName);
-  var keyIdx = headers.indexOf(fieldName);
-  if (keyIdx < 0) return false;
+  var idxMap = getSheetHeaderIndexMap_(spreadsheet, sheet, sheetName);
+  var keyIdx = idxMap[fieldName];
+  if (keyIdx === undefined) return false;
 
   var lastRow = sheet.getLastRow();
   var keyColValues = sheet.getRange(2, keyIdx + 1, lastRow - 1, 1).getValues();
@@ -6162,8 +6922,9 @@ function updateRowByField_(spreadsheet, sheetName, fieldName, fieldVal, updates)
       var rowRange = sheet.getRange(r + 2, 1, 1, headers.length);
       var updatedRow = rowRange.getValues()[0];
       for (var k in updates) {
-        var colIdx = headers.indexOf(k);
-        if (colIdx >= 0) {
+        if (!Object.prototype.hasOwnProperty.call(updates, k)) continue;
+        var colIdx = idxMap[k];
+        if (colIdx !== undefined) {
           updatedRow[colIdx] = sanitizeCell_(updates[k]);
         }
       }
@@ -6178,9 +6939,9 @@ function updateRowByField_(spreadsheet, sheetName, fieldName, fieldVal, updates)
 function deleteRowByField_(spreadsheet, sheetName, fieldName, fieldVal) {
   var sheet = spreadsheet.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1) return false;
-  var headers = getSheetHeaders_(spreadsheet, sheet, sheetName);
-  var keyIdx = headers.indexOf(fieldName);
-  if (keyIdx < 0) return false;
+  var idxMap = getSheetHeaderIndexMap_(spreadsheet, sheet, sheetName);
+  var keyIdx = idxMap[fieldName];
+  if (keyIdx === undefined) return false;
 
   var colValues = sheet.getRange(2, keyIdx + 1, sheet.getLastRow() - 1, 1).getValues();
   var target = String(fieldVal);
@@ -6284,6 +7045,7 @@ function toPrivateUser_(u, viewerIsAdmin, adminEmailSet) {
         return stripped;
       })
     : [];
+  var parsedExtra = safeJson_(u.extraJson, undefined);
   return {
     uid: String(u.uid),
     email: email,
@@ -6311,6 +7073,10 @@ function toPrivateUser_(u, viewerIsAdmin, adminEmailSet) {
     verificationNote: String(u.verificationNote || ''),
     verificationStatus: isAdm ? 'verified' : String(u.verificationStatus || 'unverified'),
     accountStatus: String(u.accountStatus || 'active'),
+    pinHash: parsedExtra && parsedExtra.pinHash ? String(parsedExtra.pinHash) : undefined,
+    pinSalt: parsedExtra && parsedExtra.pinSalt ? String(parsedExtra.pinSalt) : undefined,
+    hasPin: parsedExtra && typeof parsedExtra.hasPin === 'boolean' ? parsedExtra.hasPin : undefined,
+    pinSetAt: parsedExtra && parsedExtra.pinSetAt ? String(parsedExtra.pinSetAt) : undefined,
     themeMode: u.themeMode ? String(u.themeMode) : undefined,
     accentTheme: u.accentTheme ? String(u.accentTheme) : undefined,
     layoutDensity: u.layoutDensity ? String(u.layoutDensity) : undefined,
@@ -6328,7 +7094,7 @@ function toPrivateUser_(u, viewerIsAdmin, adminEmailSet) {
     pushEnabled: toBool_(u.pushEnabled),
     lastLoginAt: String(u.lastLoginAt || '') || undefined,
     lastWorkAt: String(u.lastWorkAt || '') || undefined,
-    extra: safeJson_(u.extraJson, undefined),
+    extra: parsedExtra,
     createdAt: String(u.createdAt || ''),
     updatedAt: String(u.updatedAt || ''),
   };
@@ -6865,6 +7631,35 @@ function handleReviewPaymentRequest_(token, payload) {
   var adminNote = clip_(payload.adminNote || '', 240);
   var payoutUtrOverride = clip_(payload.payoutReference || payload.utrNumber || '', 60);
   var reqRow = findRecordByField_(ws.spreadsheet, 'Payment_Requests', 'id', requestId);
+  if (!reqRow && payload.fallbackRequest && payload.fallbackRequest.uid) {
+    var fbReq = payload.fallbackRequest;
+    var seedNow = String(fbReq.createdAt || nowIso_());
+    var insertedReq = {
+      id: clip_(requestId || fbReq.id || generateId_('payreq'), 64),
+      uid: String(fbReq.uid),
+      userName: clip_(fbReq.userName || 'Member', 80),
+      userEmail: clip_(fbReq.userEmail || '', 120),
+      purpose: String(fbReq.purpose || 'wallet_topup'),
+      planId: clip_(fbReq.planId || '', 64),
+      planName: clip_(fbReq.planName || '', 80),
+      durationDays: Number(fbReq.durationDays) || 0,
+      originalAmount: Number(fbReq.originalAmount) || Number(fbReq.finalAmount) || 0,
+      discountAmount: Number(fbReq.discountAmount) || 0,
+      finalAmount: Math.max(1, Number(fbReq.finalAmount) || 1),
+      couponCodeUsed: clip_(fbReq.couponCodeUsed || '', 32),
+      referralCodeUsed: clip_(fbReq.referralCodeUsed || '', 32),
+      adminUpiId: clip_(fbReq.adminUpiId || fbReq.userUpiId || '', 80),
+      utrNumber: clip_(fbReq.utrNumber || '', 60),
+      receiptImageUrl: clip_(fbReq.receiptImageUrl || '', 500),
+      status: 'pending',
+      adminNote: '',
+      reviewedBy: '',
+      reviewedAt: '',
+      createdAt: seedNow,
+    };
+    appendRecord_(ws.spreadsheet, 'Payment_Requests', insertedReq);
+    reqRow = insertedReq;
+  }
   if (!reqRow) return { ok: false, error: 'Payment request not found.' };
   if (String(reqRow.status) !== 'pending') return { ok: false, error: 'Payment request already reviewed.' };
 
@@ -6925,7 +7720,7 @@ function handleReviewPaymentRequest_(token, payload) {
     } else if (reqPurpose === 'wallet_topup') {
       appendRecord_(ws.spreadsheet, 'Transactions', {
         id: generateId_('tx'),
-        fromUid: String(reqRow.uid),
+        fromUid: 'upi_topup',
         toUid: String(reqRow.uid),
         participantIdsJson: JSON.stringify([String(reqRow.uid)]),
         jobId: '',
@@ -7038,16 +7833,6 @@ function handleMarkCommissionPaid_(token, payload) {
   });
   var updated = findRecordByField_(ws.spreadsheet, 'Referral_Commissions', 'id', commId);
   return { ok: true, commission: parseCommissionRow_(updated || row) };
-}
-
-function extractDriveFileIdFromUrl_(url) {
-  var s = String(url || '').trim();
-  if (!s) return '';
-  var m1 = s.match(/\/d\/([a-zA-Z0-9_-]{12,})/);
-  if (m1 && m1[1]) return m1[1];
-  var m2 = s.match(/[?&]id=([a-zA-Z0-9_-]{12,})/);
-  if (m2 && m2[1]) return m2[1];
-  return '';
 }
 
 function handleDeletePaymentRequest_(token, payload) {
@@ -7649,12 +8434,16 @@ function extractDriveFileIdFromUrl_(url) {
   var s = String(url || '').trim();
   if (!s) return '';
   var m =
-    s.match(/\/d\/([a-zA-Z0-9_-]{15,})/) ||
-    s.match(/[?&]id=([a-zA-Z0-9_-]{15,})/) ||
-    s.match(/googleusercontent\.com\/d\/([a-zA-Z0-9_-]{15,})/);
+    s.match(/\/d\/([a-zA-Z0-9_-]{12,})/) ||
+    s.match(/[?&]id=([a-zA-Z0-9_-]{12,})/) ||
+    s.match(/googleusercontent\.com\/d\/([a-zA-Z0-9_-]{12,})/);
   return m && m[1] ? m[1] : '';
 }
 
+/**
+ * Deletes matching rows in descending contiguous ranges via deleteRows(start, count)
+ * for 10x-30x faster bulk cleanup and Hyper Reset on large sheets.
+ */
 function deleteRowsMatching_(spreadsheet, sheetName, predicateFn) {
   var sheet = spreadsheet.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1 || sheet.getLastColumn() <= 0) return 0;
@@ -7662,23 +8451,40 @@ function deleteRowsMatching_(spreadsheet, sheetName, predicateFn) {
   var lastCol = sheet.getLastColumn();
   var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
   var headers = values[0].map(function (h) { return String(h || '').trim(); });
-  var deleted = 0;
+  var matchRows = [];
 
-  for (var r = values.length - 1; r >= 1; r--) {
+  for (var r = 1; r < values.length; r++) {
     var row = values[r];
     var obj = {};
     for (var c = 0; c < headers.length; c++) {
       if (headers[c]) obj[headers[c]] = row[c];
     }
     if (predicateFn(obj)) {
-      sheet.deleteRow(r + 1);
-      deleted++;
+      matchRows.push(r + 1); // 1-indexed sheet row
     }
   }
-  if (deleted > 0) {
-    invalidateSheetMemCache_(spreadsheet, sheetName);
+  if (matchRows.length === 0) return 0;
+
+  // Group contiguous row indices into ranges and delete from bottom to top
+  var ranges = [];
+  var start = matchRows[0];
+  var count = 1;
+  for (var i = 1; i < matchRows.length; i++) {
+    if (matchRows[i] === start + count) {
+      count++;
+    } else {
+      ranges.push({ start: start, count: count });
+      start = matchRows[i];
+      count = 1;
+    }
   }
-  return deleted;
+  ranges.push({ start: start, count: count });
+
+  for (var j = ranges.length - 1; j >= 0; j--) {
+    sheet.deleteRows(ranges[j].start, ranges[j].count);
+  }
+  invalidateSheetMemCache_(spreadsheet, sheetName);
+  return matchRows.length;
 }
 
 function handleAdminDeleteUser_(token, payload) {
@@ -7927,5 +8733,290 @@ function handleAdminDeleteUser_(token, payload) {
     counts: counts,
   };
 }
+
+// ==================== STORAGE BREAKDOWN, 1-YEAR CLEANUP & HYPER RESET ====================
+
+function collectDriveFilesRecursiveStats_(folder, maxDepth, depth, outStats) {
+  if (!folder || depth > maxDepth) return;
+  try {
+    var files = folder.getFiles();
+    while (files.hasNext()) {
+      var file = files.next();
+      if (file.isTrashed()) continue;
+      var sz = 0;
+      try { sz = Number(file.getSize()) || 0; } catch (eSz) { sz = 0; }
+      var mime = '';
+      try { mime = String(file.getMimeType() || ''); } catch (eM) {}
+      outStats.filesCount++;
+      outStats.totalBytes += sz;
+      if (mime.indexOf('image/') === 0) {
+        outStats.photosCount++;
+        outStats.photosBytes += sz;
+      } else {
+        outStats.docsCount++;
+        outStats.docsBytes += sz;
+      }
+    }
+    var subFolders = folder.getFolders();
+    while (subFolders.hasNext()) {
+      var sub = subFolders.next();
+      if (!sub.isTrashed()) {
+        collectDriveFilesRecursiveStats_(sub, maxDepth, depth + 1, outStats);
+      }
+    }
+  } catch (eRec) {}
+}
+
+function handleAdminStorageBreakdown_(token) {
+  var ws = ensureWorkspace_(true);
+  var session = requireAuth_(ws.spreadsheet, token);
+  if (!session.isAdmin) {
+    return { ok: false, error: 'Admin authorization required.' };
+  }
+
+  var sheets = ws.spreadsheet.getSheets();
+  var sheetCounts = {};
+  var totalRows = 0;
+  var estimatedBytes = 0;
+
+  for (var i = 0; i < sheets.length; i++) {
+    var sh = sheets[i];
+    var shName = sh.getName();
+    var lastRow = sh.getLastRow();
+    var lastCol = sh.getLastColumn();
+    var dataRows = Math.max(0, lastRow - 1);
+    sheetCounts[shName] = dataRows;
+    totalRows += dataRows;
+    if (lastRow > 1 && lastCol > 0) {
+      var maxSampleRows = Math.min(lastRow - 1, 250);
+      var vals = sh.getRange(2, 1, maxSampleRows, lastCol).getValues();
+      var sampleBytes = 0;
+      for (var r = 0; r < vals.length; r++) {
+        for (var c = 0; c < vals[r].length; c++) {
+          sampleBytes += String(vals[r][c] || '').length;
+        }
+      }
+      if (maxSampleRows < dataRows && maxSampleRows > 0) {
+        sampleBytes = Math.round((sampleBytes / maxSampleRows) * dataRows);
+      }
+      estimatedBytes += sampleBytes;
+    }
+  }
+
+  var driveStats = {
+    filesCount: 0,
+    photosCount: 0,
+    docsCount: 0,
+    totalBytes: 0,
+    photosBytes: 0,
+    docsBytes: 0,
+  };
+  collectDriveFilesRecursiveStats_(ws.folder, 3, 0, driveStats);
+
+  return {
+    ok: true,
+    skipFlush: true,
+    sheets: {
+      totalRows: totalRows,
+      estimatedBytes: estimatedBytes,
+      sheetCounts: sheetCounts,
+    },
+    drive: driveStats,
+  };
+}
+
+function handleAdminCleanupInactiveUsers_(token, payload) {
+  var ws = ensureWorkspace_(true);
+  var session = requireAuth_(ws.spreadsheet, token);
+  if (!session.isAdmin) {
+    return { ok: false, error: 'Admin authorization required.' };
+  }
+
+  var cutoffDays = Math.max(30, Number((payload && payload.cutoffDays) || 365));
+  var cutoffMs = Date.now() - cutoffDays * 24 * 60 * 60 * 1000;
+  var requestedUidsMap = {};
+  if (payload && Array.isArray(payload.inactiveUids)) {
+    for (var qi = 0; qi < payload.inactiveUids.length; qi++) {
+      var u = String(payload.inactiveUids[qi] || '').trim();
+      if (u) requestedUidsMap[u] = true;
+    }
+  }
+
+  var allUsers = readRecords_(ws.spreadsheet, 'Users');
+  var adminSet = getActiveAdminEmailSet_(ws.spreadsheet);
+  var targetUids = {};
+  var skippedAdmins = 0;
+
+  for (var i = 0; i < allUsers.length; i++) {
+    var row = allUsers[i];
+    var uid = String(row.uid || '').trim();
+    if (!uid) continue;
+    var email = normalizeEmail_(row.email);
+    if (isPrimeAdminEmail_(email) || adminSet[email] || String(row.role || '') === 'admin') {
+      skippedAdmins++;
+      continue;
+    }
+    if (requestedUidsMap[uid]) {
+      targetUids[uid] = true;
+      continue;
+    }
+    var timestamps = [row.lastLoginAt, row.lastWorkAt, row.updatedAt, row.createdAt];
+    var latestMs = 0;
+    for (var t = 0; t < timestamps.length; t++) {
+      if (!timestamps[t]) continue;
+      var parsed = Date.parse(String(timestamps[t]));
+      if (!isNaN(parsed) && parsed > latestMs) latestMs = parsed;
+    }
+    if (latestMs > 0 && latestMs <= cutoffMs) {
+      targetUids[uid] = true;
+    }
+  }
+
+  var deletedUids = Object.keys(targetUids);
+  if (deletedUids.length === 0) {
+    return {
+      ok: true,
+      skipFlush: true,
+      deletedUsersCount: 0,
+      deletedUserUids: [],
+      deletedDriveFilesCount: 0,
+      skippedAdminsCount: skippedAdmins,
+    };
+  }
+
+  // Trash Drive files owned by those inactive users
+  var deletedDriveFiles = 0;
+  var driveRows = readRecords_(ws.spreadsheet, 'Drive_Files');
+  for (var di = 0; di < driveRows.length; di++) {
+    if (targetUids[String(driveRows[di].ownerUid || '')] && driveRows[di].id) {
+      try {
+        DriveApp.getFileById(String(driveRows[di].id)).setTrashed(true);
+        deletedDriveFiles++;
+      } catch (eTr) {}
+    }
+  }
+
+  deleteRowsMatching_(ws.spreadsheet, 'Drive_Files', function (r) {
+    return Boolean(targetUids[String(r.ownerUid || '')]);
+  });
+  deleteRowsMatching_(ws.spreadsheet, 'Notifications', function (r) {
+    return Boolean(targetUids[String(r.recipientUid || '')] || targetUids[String(r.senderUid || '')]);
+  });
+  deleteRowsMatching_(ws.spreadsheet, 'Sessions', function (r) {
+    return Boolean(targetUids[String(r.uid || '')]);
+  });
+  deleteRowsMatching_(ws.spreadsheet, 'Users', function (r) {
+    return Boolean(targetUids[String(r.uid || '')]);
+  });
+
+  clearCollectionsMetaCache_();
+  return {
+    ok: true,
+    deletedUsersCount: deletedUids.length,
+    deletedUserUids: deletedUids,
+    deletedDriveFilesCount: deletedDriveFiles,
+    skippedAdminsCount: skippedAdmins,
+  };
+}
+
+function trashNonAdminDriveFilesRecursive_(folder, protectedFileIds, maxDepth, depth) {
+  if (!folder || depth > maxDepth) return 0;
+  var trashed = 0;
+  try {
+    var files = folder.getFiles();
+    while (files.hasNext()) {
+      var f = files.next();
+      if (f.isTrashed()) continue;
+      if (protectedFileIds[f.getId()]) continue;
+      try {
+        f.setTrashed(true);
+        trashed++;
+      } catch (eF) {}
+    }
+    var subs = folder.getFolders();
+    while (subs.hasNext()) {
+      var s = subs.next();
+      if (!s.isTrashed()) {
+        trashed += trashNonAdminDriveFilesRecursive_(s, protectedFileIds, maxDepth, depth + 1);
+      }
+    }
+  } catch (eDir) {}
+  return trashed;
+}
+
+function handleAdminHyperReset_(token, payload) {
+  var ws = ensureWorkspace_(true);
+  var session = requireAuth_(ws.spreadsheet, token);
+  if (!session.isAdmin) {
+    return { ok: false, error: 'Admin authorization required for Hyper Reset.' };
+  }
+
+  var adminEmailsMap = getActiveAdminEmailSet_(ws.spreadsheet);
+  adminEmailsMap[getPrimeAdminEmail_()] = true;
+  if (session.email) adminEmailsMap[normalizeEmail_(session.email)] = true;
+  if (payload && Array.isArray(payload.adminEmails)) {
+    for (var ae = 0; ae < payload.adminEmails.length; ae++) {
+      var cleanAe = normalizeEmail_(payload.adminEmails[ae]);
+      if (cleanAe) adminEmailsMap[cleanAe] = true;
+    }
+  }
+
+  var protectedAdminUids = {};
+  if (session.uid) protectedAdminUids[String(session.uid)] = true;
+
+  // Keep Admin personal files (if any) safe when wiping Drive
+  var protectedFileIds = {};
+  var allUsers = readRecords_(ws.spreadsheet, 'Users');
+  for (var ui = 0; ui < allUsers.length; ui++) {
+    var uRow = allUsers[ui];
+    var uEmail = normalizeEmail_(uRow.email);
+    if (isPrimeAdminEmail_(uEmail) || adminEmailsMap[uEmail] || String(uRow.role || '') === 'admin') {
+      protectedAdminUids[String(uRow.uid || '')] = true;
+      var avId = extractDriveFileIdFromUrl_(uRow.avatarUrl);
+      if (avId) protectedFileIds[avId] = true;
+    }
+  }
+
+  var sheetRowsDeleted = 0;
+  var protectedSheets = {
+    App_Config: true,
+    Admins: true,
+    Developer_Apps: true,
+  };
+
+  var allSheets = ws.spreadsheet.getSheets();
+  for (var si = 0; si < allSheets.length; si++) {
+    var sheet = allSheets[si];
+    var shName = sheet.getName();
+    if (protectedSheets[shName]) continue;
+    if (shName === 'Users') {
+      sheetRowsDeleted += deleteRowsMatching_(ws.spreadsheet, 'Users', function (r) {
+        var rEmail = normalizeEmail_(r.email);
+        return !(isPrimeAdminEmail_(rEmail) || adminEmailsMap[rEmail] || String(r.role || '') === 'admin');
+      });
+    } else if (shName === 'Sessions') {
+      sheetRowsDeleted += deleteRowsMatching_(ws.spreadsheet, 'Sessions', function (r) {
+        return !protectedAdminUids[String(r.uid || '')];
+      });
+    } else if (sheet.getLastRow() > 1) {
+      var rowsCount = sheet.getLastRow() - 1;
+      sheet.deleteRows(2, rowsCount);
+      sheetRowsDeleted += rowsCount;
+      invalidateSheetMemCache_(ws.spreadsheet, shName);
+    }
+  }
+
+  // Trash test/user Drive files inside app folder while keeping Admin avatars & folder hierarchy
+  var driveFilesTrashed = trashNonAdminDriveFilesRecursive_(ws.folder, protectedFileIds, 4, 0);
+
+  clearCollectionsMetaCache_();
+  return {
+    ok: true,
+    deletedSheetRows: sheetRowsDeleted,
+    deletedDriveFiles: driveFilesTrashed,
+    preservedAdmins: Object.keys(adminEmailsMap),
+  };
+}
+
 
 

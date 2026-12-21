@@ -113,10 +113,13 @@ import {
   AppControllerPanel,
   CONTROLLER_LOCKED_SECTIONS,
   type AppControllerTab,
+  type ControllerCandidateUser,
 } from './AppControllerPanel';
 import { BackgroundPushControlPanel } from './BackgroundPushControlPanel';
 import { GoogleCloudStoragePanel } from './GoogleCloudStoragePanel';
 import { PermissionsCenterPanel } from './PermissionsCenterPanel';
+import { KycDocStatusStrip } from './KycDocStatusStrip';
+import type { KycDocVisualStatus } from '../utils/deliveryPopupsAndKycStatus';
 import {
   KycVerificationPanel,
   MyReviewsPanel,
@@ -140,6 +143,7 @@ interface SettingsViewProps {
   privateUser: PrivateUser | null;
   reviews: Review[];
   allPublicProfiles?: PublicProfile[];
+  adminCandidateUsers?: ControllerCandidateUser[];
   referralCommissions?: ReferralCommissionRecord[];
   instantReferralRules?: InstantReferralRules;
   appShareUrl?: string;
@@ -217,11 +221,16 @@ interface SettingsViewProps {
       extra: Record<string, unknown>;
     }>,
     priv: Partial<{
+      email: string;
       role: UserRole;
       networkIdentity: NetworkIdentity;
       phone: string;
       fullAddress: string;
       upiId: string;
+      pinHash: string;
+      pinSalt: string;
+      hasPin: boolean;
+      pinSetAt: string;
       extra: Record<string, unknown>;
     }>,
     opts?: {
@@ -504,6 +513,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   privateUser,
   reviews,
   allPublicProfiles = [],
+  adminCandidateUsers = [],
   referralCommissions = [],
   instantReferralRules,
   appShareUrl,
@@ -626,12 +636,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const { isInstalled, isInstallable, isIOS, isAndroid } = usePWAInstall();
   const [searchQuery, setSearchQuery] = useState('');
   const [controllerInitialTab, setControllerInitialTab] = useState<AppControllerTab>('controls');
+  const [requestedKycDoc, setRequestedKycDoc] = useState<{
+    docType: Exclude<IdDocType, 'none'>;
+    status: KycDocVisualStatus;
+    nonce: number;
+  } | null>(null);
 
   useEffect(() => {
     if (requestedControllerTab?.tab) {
       setControllerInitialTab(requestedControllerTab.tab);
     }
   }, [requestedControllerTab]);
+
+  const handleOpenKycForDoc = (
+    docType?: Exclude<IdDocType, 'none'>,
+    status?: KycDocVisualStatus
+  ) => {
+    if (docType && status) {
+      setRequestedKycDoc({ docType, status, nonce: Date.now() });
+    }
+    onSelectSection('verification');
+  };
 
   const currentLangLabel =
     LANGUAGES.find((l) => l.code === language)?.nativeLabel || 'English';
@@ -724,6 +749,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           onApplyDefaultsToMyView={onApplyDefaultsToMyView}
           currentCommerceConfig={currentCommerceConfig}
           onCommerceConfigSaved={onCommerceConfigSaved}
+          existingUsers={adminCandidateUsers}
+          isPrimeAdmin={isPrimeAdmin}
           initialTab={section === 'controller' ? controllerInitialTab : 'controls'}
           onToast={onNotify}
         />
@@ -737,6 +764,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             uid={uid}
             isAdmin={isAdmin}
             isPrimeAdmin={isPrimeAdmin}
+            userEmail={userEmail}
             publicProfile={publicProfile}
             privateUser={privateUser}
             reviews={reviews}
@@ -748,7 +776,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             appsScriptConnected={appsScriptConnected}
             onRequireAuth={onRequireAuth}
             onOpenAppsScriptSetup={() => onSelectSection('google_storage')}
-            onOpenKycSection={isAdmin ? undefined : () => onSelectSection('verification')}
+            onOpenKycSection={isAdmin ? undefined : handleOpenKycForDoc}
             onOpenResume={!isAdmin && uid && onOpenResume ? () => onOpenResume(uid) : undefined}
             onInspectMember={onInspectMember}
             onOpenReferralsHub={() => onNavigateView('referrals')}
@@ -775,6 +803,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onSubmitVerification={onSubmitVerification}
             onSaveKycDocuments={onSaveKycDocuments}
             onRequestConfirm={onRequestConfirm}
+            requestedDocFocus={requestedKycDoc}
           />
         );
 
@@ -1926,7 +1955,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               id: 'verification',
               icon: <BadgeCheck className="w-4 h-4" />,
               title: 'ID & Shop Verification (KYC)',
-              subtitle: 'Aadhaar, PAN, GST or Trade License verification',
+              subtitle: 'Aadhaar, PAN, Voter ID, DL, GST, Udyam, Bank or Other docs',
               value: privateUser?.verificationStatus
                 ? privateUser.verificationStatus.charAt(0).toUpperCase() +
                   privateUser.verificationStatus.slice(1)
@@ -2221,72 +2250,86 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     <div className="space-y-4">
       {/* Top Native Profile Card (shown in Profile workspace only) */}
       {isProfileMode && (uid ? (
-        <button
-          type="button"
-          onClick={() => onSelectSection('profile')}
-          className={`w-full glass-3d-card rounded-2xl border p-4 flex items-center gap-3.5 text-left app-row-tap transition-colors ${
+        <div
+          className={`w-full glass-3d-card rounded-2xl border overflow-hidden transition-colors ${
             activeSection === 'profile'
               ? 'brand-border brand-soft'
               : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
           }`}
         >
-          <img
-            src={publicProfile?.avatarUrl || userPhotoURL || ASSETS.workerAvatar}
-            alt={userDisplayName}
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              if (e.currentTarget.src !== ASSETS.workerAvatar) {
-                e.currentTarget.src = ASSETS.workerAvatar;
-              }
-            }}
-            className="w-14 h-14 rounded-2xl object-cover shrink-0 bg-slate-200"
-          />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <span className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
-                {publicProfile?.displayName || userDisplayName}
-              </span>
-              {publicProfile?.verificationStatus === 'verified' && (
-                <BadgeCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              )}
+          <button
+            type="button"
+            onClick={() => onSelectSection('profile')}
+            className="w-full p-4 flex items-center gap-3.5 text-left app-row-tap"
+          >
+            <img
+              src={publicProfile?.avatarUrl || userPhotoURL || ASSETS.workerAvatar}
+              alt={userDisplayName}
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                if (e.currentTarget.src !== ASSETS.workerAvatar) {
+                  e.currentTarget.src = ASSETS.workerAvatar;
+                }
+              }}
+              className="w-14 h-14 rounded-2xl object-cover shrink-0 bg-slate-200"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
+                  {publicProfile?.displayName || userDisplayName}
+                </span>
+                {publicProfile?.verificationStatus === 'verified' && (
+                  <BadgeCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                )}
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                {userEmail}
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mt-1 flex-wrap">
+                {isAdmin ? (
+                  <>
+                    <span className="font-semibold text-indigo-700 dark:text-indigo-400">
+                      {isPrimeAdmin ? 'Prime Super Admin' : 'Platform Admin'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{publicProfile?.city || 'Headquarters'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400 font-semibold">
+                      Treasury {formatINR(availableBalance)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="capitalize font-medium text-slate-700 dark:text-slate-300">
+                      {publicProfile?.role === 'admin' ? 'Admin' : 'User'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{publicProfile?.city || 'Set city'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                      {avgRating}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-slate-700 dark:text-slate-300 font-mono tabular-nums">
+                      {membershipSummary.value}
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-              {userEmail}
+            <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
+          </button>
+
+          {!isAdmin && (
+            <div className="px-3.5 py-2.5 border-t border-slate-100 dark:border-slate-800/80 bg-white/50 dark:bg-slate-950/35">
+              <KycDocStatusStrip
+                compact
+                privateUser={privateUser}
+                onSelectDoc={(docType, status) => handleOpenKycForDoc(docType, status)}
+              />
             </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mt-1 flex-wrap">
-              {isAdmin ? (
-                <>
-                  <span className="font-semibold text-indigo-700 dark:text-indigo-400">
-                    {isPrimeAdmin ? 'Prime Super Admin' : 'Platform Admin'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{publicProfile?.city || 'Headquarters'}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400 font-semibold">
-                    Treasury {formatINR(availableBalance)}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="capitalize font-medium text-slate-700 dark:text-slate-300">
-                    {publicProfile?.role === 'admin' ? 'Admin' : 'User'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{publicProfile?.city || 'Set city'}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
-                    {avgRating}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-medium text-slate-700 dark:text-slate-300 font-mono tabular-nums">
-                    {membershipSummary.value}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-          <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
-        </button>
+          )}
+        </div>
       ) : (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
@@ -2504,9 +2547,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       ) : (
         <div className="hidden lg:grid lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-5 xl:col-span-4">{renderMenu()}</div>
+          <div className="lg:col-span-5 xl:col-span-4 min-w-0">{renderMenu()}</div>
 
-          <div className="lg:col-span-7 xl:col-span-8 space-y-4 sticky top-20">
+          <div className="lg:col-span-7 xl:col-span-8 min-w-0 space-y-4 sticky top-20 self-start max-h-[calc(100vh-6rem)] overflow-y-auto pr-1">
             <div className="pb-2 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
               <div>
                 <h1 className="font-display text-xl font-bold text-slate-900 dark:text-white">

@@ -188,11 +188,14 @@ export const ThemeStageBanner: React.FC<ThemeStageBannerProps> = ({
       collapseCooldownUntilRef.current = Date.now() + 450;
       wheelUpAccumRef.current = 0;
       if (el) {
-        const measured = el.scrollHeight || el.getBoundingClientRect().height || lastHeightRef.current;
+        const measured = el.scrollHeight || lastHeightRef.current || 220;
         if (measured > 0) lastHeightRef.current = measured;
         el.style.maxHeight = `${lastHeightRef.current}px`;
-        void el.offsetHeight;
-        el.style.maxHeight = '0px';
+        window.requestAnimationFrame(() => {
+          if (collapsedRef.current && sectionRef.current) {
+            sectionRef.current.style.maxHeight = '0px';
+          }
+        });
       }
     } else if (el) {
       const target = Math.max(el.scrollHeight || 0, lastHeightRef.current || 220);

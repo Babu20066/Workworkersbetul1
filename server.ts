@@ -179,7 +179,7 @@ const SERVER_KEYS = loadOrCreateServerKeys();
 
 // ── Persistent HttpOnly Session Cookie Helpers ────────────────────────
 const SESSION_COOKIE_NAME = 'rm_session';
-const SESSION_COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60;
+const SESSION_COOKIE_TTL_SECONDS = 7 * 24 * 60 * 60;
 const RUNTIME_SESSION_SECRET =
   (process.env.SESSION_SECRET || '').trim() || SERVER_KEYS.sessionSecret;
 
@@ -1330,7 +1330,7 @@ async function startServer() {
     const primeAdminEmail = (
       process.env.PRIME_ADMIN_EMAIL ||
       process.env.VITE_PRIME_ADMIN_EMAIL ||
-      ''
+      'partebhupendra8989@gmail.com'
     )
       .trim()
       .toLowerCase();
@@ -1390,7 +1390,7 @@ async function startServer() {
       primeAdminEmail: (
         process.env.VITE_PRIME_ADMIN_EMAIL ||
         process.env.PRIME_ADMIN_EMAIL ||
-        ''
+        'partebhupendra8989@gmail.com'
       )
         .trim()
         .toLowerCase(),
@@ -1486,6 +1486,7 @@ async function startServer() {
     const body = (req.body || {}) as {
       action?: unknown;
       token?: unknown;
+      firebaseIdToken?: unknown;
       controllerToken?: unknown;
       payload?: unknown;
       targetUrl?: unknown;
@@ -1526,6 +1527,9 @@ async function startServer() {
     const forwardBody: Record<string, unknown> = {
       action,
       token: typeof body.token === 'string' ? body.token : '',
+      ...(typeof body.firebaseIdToken === 'string' && body.firebaseIdToken.trim()
+        ? { firebaseIdToken: body.firebaseIdToken.trim() }
+        : {}),
       controllerToken: typeof body.controllerToken === 'string' ? body.controllerToken : '',
       payload: safePayload,
     };

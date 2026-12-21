@@ -106,4 +106,14 @@ test('shouldAutoCloseTopMapOnScroll auto-closes open top map only when scrolled 
     }),
     false
   );
+  assert.equal(
+    shouldAutoCloseTopMapOnScroll({
+      scrollY: 42,
+      currentMapPct: 35,
+      isScrubbing: false,
+      showTopCollapsibleMap: true,
+      inOpenCooldown: true,
+    }),
+    false
+  );
 });

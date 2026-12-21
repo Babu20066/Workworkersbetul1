@@ -46,6 +46,11 @@ import {
 } from '../utils/mapPinStyles';
 import { CoMap } from './CoMap';
 import { radiusKmToZoom, type SearchAreaFocus } from '../utils/areaSearchAndStep';
+import {
+  clusterMarkersForViewport,
+  createRafThrottle,
+  type ViewportBoundsBox,
+} from '../utils/mapClustering';
 
 interface JobsMapProps {
   jobs: Job[];
@@ -175,6 +180,64 @@ const MapCapabilitiesGuard: React.FC<{
   return null;
 };
 
+const ViewportBoundsTracker: React.FC<{
+  onViewportChange: (snapshot: { zoom: number; bounds: ViewportBoundsBox | null }) => void;
+}> = ({ onViewportChange }) => {
+  const map = useMap('jobs-explore-map');
+
+  useEffect(() => {
+    if (!map) return;
+    let timer = 0;
+
+    const emitSnapshot = () => {
+      try {
+        const z = map.getZoom();
+        const b = map.getBounds();
+        const ne = b?.getNorthEast();
+        const sw = b?.getSouthWest();
+        onViewportChange({
+          zoom: typeof z === 'number' ? z : 13,
+          bounds:
+            ne && sw
+              ? {
+                  south: sw.lat(),
+                  west: sw.lng(),
+                  north: ne.lat(),
+                  east: ne.lng(),
+                }
+              : null,
+        });
+      } catch {
+        // Ignore transient map state before bounds ready
+      }
+    };
+
+    const rafEmit = createRafThrottle(emitSnapshot);
+    const schedule = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = 0;
+        rafEmit();
+      }, 140);
+    };
+
+    emitSnapshot();
+    const idleListener = map.addListener('idle', schedule);
+    const zoomListener = map.addListener('zoom_changed', schedule);
+    const boundsListener = map.addListener('bounds_changed', schedule);
+
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      rafEmit.cancel();
+      idleListener?.remove?.();
+      zoomListener?.remove?.();
+      boundsListener?.remove?.();
+    };
+  }, [map, onViewportChange]);
+
+  return null;
+};
+
 const SearchAreaRadiusCircle: React.FC<{
   center: Coordinates | null;
   radiusKm: number;
@@ -240,6 +303,8 @@ const MapCameraController: React.FC<{
   userCoords: Coordinates | null;
   searchAreaFocus?: SearchAreaFocus | null;
   areaFocusTick?: number;
+  clusterZoomTarget?: { lat: number; lng: number; zoom: number } | null;
+  clusterZoomTick?: number;
 }> = ({
   mappedJobs,
   jobsFingerprint,
@@ -250,6 +315,8 @@ const MapCameraController: React.FC<{
   userCoords,
   searchAreaFocus = null,
   areaFocusTick = 0,
+  clusterZoomTarget = null,
+  clusterZoomTick = 0,
 }) => {
   const map = useMap('jobs-explore-map');
   const lastFittedRef = useRef<string>('');
@@ -352,6 +419,13 @@ const MapCameraController: React.FC<{
     map.setZoom(14);
   }, [map, nearMeTick, userCoords]);
 
+  // Zoom into clicked marker cluster
+  useEffect(() => {
+    if (!map || clusterZoomTick === 0 || !clusterZoomTarget) return;
+    map.panTo({ lat: clusterZoomTarget.lat, lng: clusterZoomTarget.lng });
+    map.setZoom(clusterZoomTarget.zoom);
+  }, [map, clusterZoomTick, clusterZoomTarget]);
+
   return null;
 };
 
@@ -396,6 +470,16 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
   const [advancedMarkersReady, setAdvancedMarkersReady] = useState(false);
   const [mapType, setMapType] = useState<'roadmap' | 'hybrid'>('roadmap');
   const [previewJobId, setPreviewJobId] = useState<string | null>(selectedJobId);
+  const [viewportSnapshot, setViewportSnapshot] = useState<{
+    zoom: number;
+    bounds: ViewportBoundsBox | null;
+  }>({ zoom: 13, bounds: null });
+  const [clusterZoomTarget, setClusterZoomTarget] = useState<{
+    lat: number;
+    lng: number;
+    zoom: number;
+  } | null>(null);
+  const [clusterZoomTick, setClusterZoomTick] = useState(0);
 
   const resolvedKey = mapsApiKey.trim();
 
@@ -434,6 +518,26 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
   );
 
   const pinPoints = useMemo(() => spreadOverlappingPinCoords(mappedJobs), [mappedJobs]);
+
+  const alwaysIncludeIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (previewJobId) ids.add(previewJobId);
+    if (selectedJobId) ids.add(selectedJobId);
+    return ids;
+  }, [previewJobId, selectedJobId]);
+
+  const clusteredResult = useMemo(
+    () =>
+      clusterMarkersForViewport(mappedJobs, {
+        zoom: viewportSnapshot.zoom,
+        bounds: viewportSnapshot.bounds,
+        cellSizePx: 64,
+        maxClusterZoom: 15,
+        boundsPadRatio: 0.25,
+        alwaysIncludeIds,
+      }),
+    [mappedJobs, viewportSnapshot.zoom, viewportSnapshot.bounds, alwaysIncludeIds]
+  );
 
   const jobsFingerprint = useMemo(
     () =>
@@ -717,6 +821,7 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
               onReadyChange={setAdvancedMarkersReady}
               onUnavailable={handleMapUnavailable}
             />
+            <ViewportBoundsTracker onViewportChange={setViewportSnapshot} />
             <MapCameraController
               mappedJobs={mappedJobs}
               jobsFingerprint={jobsFingerprint}
@@ -727,6 +832,8 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
               userCoords={userCoords}
               searchAreaFocus={searchAreaFocus}
               areaFocusTick={areaFocusTick}
+              clusterZoomTarget={clusterZoomTarget}
+              clusterZoomTick={clusterZoomTick}
             />
             <SearchAreaRadiusCircle
               center={
@@ -783,7 +890,50 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
             )}
 
             {advancedMarkersReady &&
-              pinPoints.map(({ item: job, displayLat, displayLng }) => {
+              clusteredResult.clusters.map((cluster) => {
+                const styleCfg =
+                  CATEGORY_PIN_STYLES[cluster.dominantCategory] || CATEGORY_PIN_STYLES.other;
+                const accent = isDark ? styleCfg.accentDarkHex : styleCfg.accentHex;
+                const sizePx = cluster.count >= 50 ? 46 : cluster.count >= 15 ? 42 : 36;
+                return (
+                  <AdvancedMarker
+                    key={cluster.id}
+                    position={{ lat: cluster.lat, lng: cluster.lng }}
+                    title={`${cluster.count} jobs in this area — click to zoom in`}
+                    zIndex={460}
+                    onClick={() => {
+                      setClusterZoomTarget({
+                        lat: cluster.lat,
+                        lng: cluster.lng,
+                        zoom: Math.min(17, Math.max(Math.round(viewportSnapshot.zoom) + 2, 15)),
+                      });
+                      setClusterZoomTick((n) => n + 1);
+                    }}
+                  >
+                    <button
+                      type="button"
+                      aria-label={`${cluster.count} jobs in this area. Click to zoom in.`}
+                      style={{
+                        width: sizePx,
+                        height: sizePx,
+                        border: `3px solid ${accent}`,
+                      }}
+                      className="relative rounded-full bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono text-xs font-extrabold shadow-lg flex items-center justify-center cursor-pointer transition-transform hover:scale-110"
+                    >
+                      <span>{cluster.count > 99 ? '99+' : cluster.count}</span>
+                      {cluster.verifiedCount > 0 && (
+                        <span
+                          className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-500 border border-white"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  </AdvancedMarker>
+                );
+              })}
+
+            {advancedMarkersReady &&
+              clusteredResult.singles.map(({ item: job, displayLat, displayLng }) => {
               const isSelected = job.id === previewJobId || job.id === selectedJobId;
               const isEscrow = job.escrowStatus === 'funded';
               const customCat =

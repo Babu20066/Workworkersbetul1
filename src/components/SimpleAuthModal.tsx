@@ -14,6 +14,7 @@ import {
 import {
   fetchUserFromFirestore,
   getFirebaseStatusSummary,
+  resolveFirestoreAdminAccess,
   saveFirebaseSessionCache,
   signInWithGoogleFirebase,
   signInWithGoogleRedirectFirebase,
@@ -199,12 +200,16 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
       const isPrime = isPrimeAdminEmail(email);
 
       setStageText(isHi ? 'आपकी प्रोफ़ाइल लोड हो रही है...' : 'Loading your profile...');
-      const existing = await fetchUserFromFirestore(uid);
+      const [existing, adminAccess] = await Promise.all([
+        fetchUserFromFirestore(uid),
+        resolveFirestoreAdminAccess(uid, email),
+      ]);
       const isExistingComplete = Boolean(
         existing.privateUser &&
           existing.publicProfile &&
           (existing.privateUser.phone || '').replace(/\D+/g, '').length >= 10 &&
-          (existing.publicProfile.city || '').trim().length > 0
+          (existing.publicProfile.city || '').trim().length > 0 &&
+          Boolean(existing.privateUser.hasPin)
       );
 
       const resolvedIdentity: NetworkIdentity =
@@ -214,15 +219,23 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         'worker';
 
       const cleanRefCode = referredByCode.trim().toUpperCase();
+      const resolvedIsPrime =
+        isPrime || adminAccess.isPrimeAdmin || Boolean(existing.publicProfile?.isPrimeAdmin);
+      const resolvedIsAdmin =
+        resolvedIsPrime || adminAccess.isAdmin || Boolean(existing.publicProfile?.isAdmin);
 
       const authUser: AuthUser = {
         uid,
         email,
         displayName: existing.publicProfile?.displayName || displayName,
         photoURL: existing.publicProfile?.avatarUrl || photoURL || null,
-        isAdmin: isPrime || Boolean(existing.publicProfile?.isAdmin),
-        isPrimeAdmin: isPrime || Boolean(existing.publicProfile?.isPrimeAdmin),
+        isAdmin: resolvedIsAdmin,
+        isPrimeAdmin: resolvedIsPrime,
       };
+
+      const resolvedVerStatus = resolvedIsAdmin
+        ? 'verified'
+        : existing.publicProfile?.verificationStatus || 'unverified';
 
       const pubProfile: PublicProfile = {
         ...(existing.publicProfile || {}),
@@ -234,10 +247,10 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         city: existing.publicProfile?.city || '',
         skills: existing.publicProfile?.skills || [],
         avatarUrl: existing.publicProfile?.avatarUrl || photoURL,
-        availableForWork: existing.publicProfile?.availableForWork ?? true,
+        availableForWork: authUser.isAdmin ? false : (existing.publicProfile?.availableForWork ?? true),
         isAdmin: authUser.isAdmin,
         isPrimeAdmin: authUser.isPrimeAdmin,
-        verificationStatus: existing.publicProfile?.verificationStatus || 'unverified',
+        verificationStatus: resolvedVerStatus,
         accountStatus: existing.publicProfile?.accountStatus || 'active',
         isPublic: true,
         ratingAvg: Number(existing.publicProfile?.ratingAvg ?? 0),
@@ -268,7 +281,9 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
         phone: existing.privateUser?.phone || googleUser.phoneNumber || '',
         fullAddress: existing.privateUser?.fullAddress || '',
         referredByCode: finalReferredByCode,
-        verificationStatus: existing.privateUser?.verificationStatus || 'unverified',
+        verificationStatus: resolvedIsAdmin
+          ? 'verified'
+          : existing.privateUser?.verificationStatus || 'unverified',
         accountStatus: existing.privateUser?.accountStatus || 'active',
         lastLoginAt: new Date().toISOString(),
         createdAt: existing.privateUser?.createdAt || new Date().toISOString(),
@@ -410,8 +425,8 @@ export const SimpleAuthModal: React.FC<SimpleAuthModalProps> = ({
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   {isHi
-                    ? 'कोई फॉर्म या पासवर्ड नहीं — बस Google चुनें और प्रोफ़ाइल भरें।'
-                    : 'No password or form — just tap Google & add your profile.'}
+                    ? 'कोई पासवर्ड नहीं — Google चुनें, ईमेल अपने आप भरेगा और 6-अंकों का PIN बनाएं।'
+                    : 'No password — tap Google, email auto-fills & set your 6-digit PIN.'}
                 </p>
               </div>
             </div>

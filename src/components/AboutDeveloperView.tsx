@@ -487,12 +487,30 @@ export const AboutDeveloperView: React.FC<AboutDeveloperViewProps> = ({
         </div>
 
         {appsLoading && localApps.length === 0 ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+          <div
+            role="status"
+            aria-busy="true"
+            aria-label="Loading apps"
+            className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5"
+          >
             {[0, 1, 2].map((idx) => (
               <div
                 key={idx}
-                className="h-56 rounded-3xl border border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 animate-pulse"
-              />
+                className="skeleton-card rounded-3xl p-5 flex flex-col justify-between gap-4 min-h-[224px]"
+              >
+                <div className="flex items-center gap-3">
+                  <span className="w-12 h-12 rounded-2xl skeleton-shimmer shrink-0" />
+                  <div className="space-y-2 flex-1 min-w-0">
+                    <span className="block h-4 w-2/3 rounded-lg skeleton-shimmer" />
+                    <span className="block h-3 w-1/2 rounded-lg skeleton-shimmer" />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <span className="block h-3 w-full rounded-lg skeleton-shimmer" />
+                  <span className="block h-3 w-4/5 rounded-lg skeleton-shimmer" />
+                </div>
+                <span className="block h-10 w-full rounded-2xl skeleton-shimmer" />
+              </div>
             ))}
           </div>
         ) : visibleApps.length === 0 ? (

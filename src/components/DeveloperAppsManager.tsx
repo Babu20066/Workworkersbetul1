@@ -740,12 +740,16 @@ export const DeveloperAppsManager: React.FC<DeveloperAppsManagerProps> = ({
         </div>
 
         {loading ? (
-          <div className="space-y-3 py-2">
-            {[0, 1].map((idx) => (
-              <div
-                key={idx}
-                className="h-20 rounded-xl bg-slate-100 dark:bg-slate-800/60 animate-pulse"
-              />
+          <div role="status" aria-busy="true" aria-label="Loading apps" className="space-y-3 py-2">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="skeleton-card rounded-2xl p-3.5 flex items-center gap-3">
+                <span className="w-11 h-11 rounded-xl skeleton-shimmer shrink-0" />
+                <div className="flex-1 space-y-2 min-w-0">
+                  <span className="block h-3.5 w-1/2 rounded-lg skeleton-shimmer" />
+                  <span className="block h-3 w-2/3 rounded-lg skeleton-shimmer" />
+                </div>
+                <span className="h-8 w-20 rounded-xl skeleton-shimmer shrink-0" />
+              </div>
             ))}
           </div>
         ) : filteredApps.length === 0 ? (

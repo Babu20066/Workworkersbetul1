@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Rocket,
   Save,
+  Search,
   Shield,
   ShieldCheck,
   Sliders,
@@ -81,6 +82,17 @@ export const CONTROLLER_LOCKED_SECTIONS: ReadonlySet<SettingsSection> = new Set<
   'google_storage',
 ]);
 
+export interface ControllerCandidateUser {
+  uid: string;
+  displayName: string;
+  email: string;
+  phone?: string;
+  city?: string;
+  role?: string;
+  isAdmin?: boolean;
+  isPrimeAdmin?: boolean;
+}
+
 interface AppControllerPanelProps {
   unlocked: boolean;
   pendingSectionLabel?: string | null;
@@ -105,6 +117,8 @@ interface AppControllerPanelProps {
     commerceConfig: PlatformCommerceConfig,
     savedToSheet: boolean
   ) => void;
+  existingUsers?: ControllerCandidateUser[];
+  isPrimeAdmin?: boolean;
   initialTab?: AppControllerTab;
   onToast?: (msg: string) => void;
 }
@@ -157,6 +171,8 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
   onApplyDefaultsToMyView,
   currentCommerceConfig,
   onCommerceConfigSaved,
+  existingUsers = [],
+  isPrimeAdmin = false,
   initialTab = 'controls',
   onToast,
 }) => {
@@ -245,17 +261,39 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
   const [adminsError, setAdminsError] = useState<string | null>(null);
   const [busyAdminId, setBusyAdminId] = useState<string | null>(null);
 
+  const [adminRegMode, setAdminRegMode] = useState<'email' | 'select_user'>('select_user');
+  const [candidateSearch, setCandidateSearch] = useState('');
+  const [selectedUserUid, setSelectedUserUid] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [designation, setDesignation] = useState('District Operations Admin');
+  const [designation, setDesignation] = useState('District Operations Co-Admin');
   const [city, setCity] = useState('Betul, Madhya Pradesh');
   const [address, setAddress] = useState('');
   const [notes, setNotes] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [registerFeedback, setRegisterFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const candidateUsers = useMemo(() => {
+    const activeAdminEmails = new Set(
+      admins.filter((a) => a.status === 'active').map((a) => a.email.trim().toLowerCase())
+    );
+    const q = candidateSearch.trim().toLowerCase();
+    return existingUsers
+      .filter((u) => {
+        if (!u.email) return false;
+        const em = u.email.trim().toLowerCase();
+        if (u.isPrimeAdmin || activeAdminEmails.has(em)) return false;
+        if (!q) return true;
+        return (
+          u.displayName.toLowerCase().includes(q) ||
+          em.includes(q) ||
+          (u.phone || '').toLowerCase().includes(q) ||
+          (u.city || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 30);
+  }, [existingUsers, admins, candidateSearch]);
 
   // Change PIN state
   const [currentPin, setCurrentPin] = useState('');
@@ -370,20 +408,29 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
     });
   };
 
+  const handlePickExistingUser = (candidate: ControllerCandidateUser) => {
+    setSelectedUserUid(candidate.uid);
+    setDisplayName(candidate.displayName || candidate.email.split('@')[0] || '');
+    setEmail(candidate.email);
+    setPhone(candidate.phone || '');
+    if (candidate.city) setCity(candidate.city);
+    setRegisterFeedback(null);
+  };
+
   const handleRegisterAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegisterFeedback(null);
     setRegistering(true);
     try {
       const created = await registerAdminAccount({
-        displayName,
+        uid: selectedUserUid || undefined,
+        displayName: displayName.trim() || email.trim().split('@')[0] || 'Co-Admin',
         email,
         phone,
         designation,
         city,
         address,
         notes,
-        password,
       });
       setAdmins((prev) => {
         const exists = prev.some((a) => a.id === created.id || a.email === created.email);
@@ -391,17 +438,17 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
           ? prev.map((a) => (a.id === created.id || a.email === created.email ? created : a))
           : [created, ...prev];
       });
+      setSelectedUserUid('');
       setDisplayName('');
       setEmail('');
       setPhone('');
       setAddress('');
       setNotes('');
-      setPassword('');
       setRegisterFeedback({
         type: 'ok',
-        text: `${created.displayName} (${created.email}) registered as Active Admin and saved to Google Sheets.`,
+        text: `${created.displayName} (${created.email}) registered as Active Co-Admin in Firebase & Google Sheets. They get Admin Desk access on Google Sign-In.`,
       });
-      onToast?.(`Admin registered: ${created.displayName}`);
+      onToast?.(`Co-Admin registered: ${created.displayName}`);
     } catch (err) {
       setRegisterFeedback({
         type: 'err',
@@ -416,9 +463,18 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
     setBusyAdminId(admin.id);
     setAdminsError(null);
     try {
-      const updated = await updateRegisteredAdminStatus(admin.id, status);
+      const updated = await updateRegisteredAdminStatus(admin.id, status, {
+        uid: admin.uid,
+        email: admin.email,
+      });
       if (updated) {
-        setAdmins((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+        setAdmins((prev) =>
+          prev.map((a) =>
+            a.id === admin.id || a.email.toLowerCase() === admin.email.toLowerCase()
+              ? { ...a, status: updated.status, updatedAt: updated.updatedAt }
+              : a
+          )
+        );
       }
       onToast?.(`${admin.displayName} status set to ${status}.`);
     } catch (err) {
@@ -1442,6 +1498,7 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
                     min={0}
                     max={50}
                     step={0.5}
+                    disabled={commerceDraft.enableJobFees === false}
                     value={commerceDraft.jobAcceptanceFeePercent}
                     onChange={(e) =>
                       setCommerceDraft((prev) => ({
@@ -1449,14 +1506,54 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
                         jobAcceptanceFeePercent: Math.min(50, Math.max(0, Number(e.target.value) || 0)),
                       }))
                     }
-                    className="w-full min-h-[40px] px-3 py-1.5 text-sm font-mono font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                    className="w-full min-h-[40px] px-3 py-1.5 text-sm font-mono font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white disabled:opacity-50"
                   />
                   <span className="text-xs font-semibold text-slate-500">%</span>
                 </div>
                 <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                  On ₹100 job → {formatINR(Math.round((100 * commerceDraft.jobAcceptanceFeePercent) / 100 * 100) / 100)} fee
+                  {commerceDraft.enableJobFees === false
+                    ? 'Charges OFF → ₹0 fee & no wallet check'
+                    : `On ₹100 job → ${formatINR(Math.round((100 * commerceDraft.jobAcceptanceFeePercent) / 100 * 100) / 100)} fee`}
                 </div>
               </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <span>Charge Fees &amp; Escrow on Job Apply / Approve</span>
+                  <span
+                    className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md ${
+                      commerceDraft.enableJobFees !== false
+                        ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                        : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    }`}
+                  >
+                    {commerceDraft.enableJobFees !== false ? 'CHARGES ON' : 'FREE / ₹0 ALLOWED'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  When OFF, both workers and employers with ₹0 wallet balance can apply, post, and confirm jobs freely with zero acceptance fee deduction or escrow lock block.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={commerceDraft.enableJobFees !== false}
+                onClick={() =>
+                  setCommerceDraft((prev) => ({
+                    ...prev,
+                    enableJobFees: prev.enableJobFees === false,
+                  }))
+                }
+                className={`min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-bold transition-colors shrink-0 ${
+                  commerceDraft.enableJobFees !== false
+                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                }`}
+              >
+                {commerceDraft.enableJobFees !== false ? 'Fees Active (Tap to Turn OFF)' : 'Free Mode ON (Tap to Enable Fees)'}
+              </button>
             </div>
           </div>
 
@@ -1797,14 +1894,43 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
             onSubmit={handleRegisterAdmin}
             className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
           >
-            <div>
-              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <UserPlus className="w-4 h-4 brand-text" />
-                Register New App Admin
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Saves full admin profile in the protected <code className="font-mono">Admins</code> Google Sheet and grants immediate admin dashboard access upon sign-in.
-              </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <UserPlus className="w-4 h-4 brand-text" />
+                  Register Co-Admin (Select User or Enter Email)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  No password needed — synced to Firebase <code className="font-mono">/admins</code> &amp; Google Sheets <code className="font-mono">Admins</code>. Co-Admin logs in via Google Auth.
+                </p>
+              </div>
+              <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1 text-xs shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setAdminRegMode('select_user')}
+                  className={`px-3 py-1.5 rounded-lg font-semibold transition-colors ${
+                    adminRegMode === 'select_user'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Select Existing User
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdminRegMode('email');
+                    setSelectedUserUid('');
+                  }}
+                  className={`px-3 py-1.5 rounded-lg font-semibold transition-colors ${
+                    adminRegMode === 'email'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Add by Email
+                </button>
+              </div>
             </div>
 
             {registerFeedback && (
@@ -1816,6 +1942,77 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
                 }`}
               >
                 {registerFeedback.text}
+              </div>
+            )}
+
+            {adminRegMode === 'select_user' && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Pick a Signed-Up Member ({candidateUsers.length} eligible)
+                  </span>
+                  {selectedUserUid && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedUserUid('')}
+                      className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                    >
+                      Clear selection
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={candidateSearch}
+                    onChange={(e) => setCandidateSearch(e.target.value)}
+                    placeholder="Search user by name, email, phone or city..."
+                    className="w-full min-h-[38px] pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                  />
+                </div>
+                {candidateUsers.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 py-2">
+                    No matching non-admin users found. Switch to &ldquo;Add by Email&rdquo; above to pre-authorize any Gmail/Google account directly.
+                  </p>
+                ) : (
+                  <div className="max-h-44 overflow-y-auto divide-y divide-slate-200/70 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                    {candidateUsers.map((candidate) => {
+                      const picked = selectedUserUid === candidate.uid;
+                      return (
+                        <button
+                          key={candidate.uid}
+                          type="button"
+                          onClick={() => handlePickExistingUser(candidate)}
+                          className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors ${
+                            picked
+                              ? 'bg-indigo-50 dark:bg-indigo-950/40'
+                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              {candidate.displayName}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 truncate">
+                              {candidate.email}
+                              {candidate.phone ? ` · ${candidate.phone}` : ''}
+                            </div>
+                          </div>
+                          <span
+                            className={`text-[11px] font-semibold px-2 py-1 rounded-md shrink-0 ${
+                              picked
+                                ? 'bg-indigo-600 text-white'
+                                : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {picked ? 'Selected ✓' : 'Select'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1837,25 +2034,27 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Admin Email *
+                  Google Sign-In Email *
                 </label>
                 <input
                   type="email"
                   required
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="admin@example.com"
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (selectedUserUid) setSelectedUserUid('');
+                  }}
+                  placeholder="coadmin@gmail.com"
                   className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Phone / WhatsApp *
+                  Phone / WhatsApp (Optional)
                 </label>
                 <input
                   type="tel"
-                  required
                   maxLength={24}
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
@@ -1874,18 +2073,17 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
                   maxLength={80}
                   value={designation}
                   onChange={(e) => setDesignation(e.target.value)}
-                  placeholder="District Coordinator / Operations Admin"
+                  placeholder="District Coordinator / Operations Co-Admin"
                   className="w-full min-h-[42px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  City / Branch *
+                  City / Branch
                 </label>
                 <input
                   type="text"
-                  required
                   maxLength={80}
                   value={city}
                   onChange={(e) => setCity(e.target.value)}
@@ -1894,28 +2092,10 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Login Password (Required for new accounts)
-                </label>
-                <div className="relative">
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    minLength={6}
-                    maxLength={128}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Minimum 6 characters"
-                    className="w-full min-h-[42px] pl-3 pr-10 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-600"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+              <div className="flex items-end">
+                <div className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>Passwordless Google Sign-In enabled automatically</span>
                 </div>
               </div>
             </div>
@@ -1954,7 +2134,11 @@ export const AppControllerPanel: React.FC<AppControllerPanelProps> = ({
               className="brand-btn min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
             >
               <UserCheck className="w-4 h-4" />
-              {registering ? 'Registering Admin...' : 'Register Admin & Save to Sheets'}
+              {registering
+                ? 'Saving Co-Admin...'
+                : selectedUserUid
+                  ? 'Promote Selected User to Co-Admin'
+                  : 'Register Co-Admin (Firebase & Sheet)'}
             </button>
           </form>
 

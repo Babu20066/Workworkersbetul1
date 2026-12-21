@@ -11,10 +11,31 @@
         "networkIdentity": { "type": "string", "enum": ["worker", "employee", "shop_owner", "contractor", "freelancer"] },
         "phone": { "type": "string", "maxLength": 32 },
         "fullAddress": { "type": "string", "maxLength": 300 },
+        "upiId": { "type": "string", "maxLength": 120 },
         "referredByCode": { "type": "string", "maxLength": 32 },
+        "referredByUid": { "type": "string", "maxLength": 128 },
+        "idType": { "type": "string", "enum": ["none", "aadhaar", "pan", "voter_id", "driving_license", "passport", "gst", "trade_license", "udyam", "bank_passbook", "other"] },
+        "idLastFour": { "type": "string", "maxLength": 16 },
+        "aadhaarMasked": { "type": "string", "maxLength": 32 },
+        "aadhaarFrontFileId": { "type": "string", "maxLength": 160 },
+        "aadhaarFrontUrl": { "type": "string", "maxLength": 90000 },
+        "aadhaarBackFileId": { "type": "string", "maxLength": 160 },
+        "aadhaarBackUrl": { "type": "string", "maxLength": 90000 },
+        "aadhaarLocked": { "type": "boolean" },
+        "kycDocuments": { "type": "array" },
+        "businessRegNote": { "type": "string", "maxLength": 300 },
+        "verificationNote": { "type": "string", "maxLength": 300 },
         "verificationStatus": { "type": "string", "enum": ["unverified", "pending", "verified", "rejected"] },
         "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "pinHash": { "type": "string", "maxLength": 128 },
+        "pinSalt": { "type": "string", "maxLength": 64 },
+        "hasPin": { "type": "boolean" },
+        "pinSetAt": { "type": "string", "format": "date-time" },
+        "walletBalance": { "type": "number" },
+        "qualifications": { "type": "array" },
         "lastLoginAt": { "type": "string", "format": "date-time" },
+        "lastWorkAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "role", "networkIdentity", "verificationStatus", "accountStatus"]
@@ -40,6 +61,8 @@
         "ratingAvg": { "type": "number" },
         "ratingCount": { "type": "number" },
         "completedJobs": { "type": "number" },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "lastWorkAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "role", "networkIdentity", "availableForWork", "verificationStatus", "accountStatus", "isPublic"]
@@ -150,6 +173,20 @@
         "city": { "type": "string", "maxLength": 120 },
         "workPhotos": { "type": "array" },
         "status": { "type": "string", "maxLength": 40 },
+        "escrowStatus": { "type": "string", "maxLength": 40 },
+        "assignedWorkerId": { "type": "string", "maxLength": 128 },
+        "assignedWorkerName": { "type": "string", "maxLength": 120 },
+        "checkInPin": { "type": "string", "maxLength": 12 },
+        "checkInToken": { "type": "string", "maxLength": 120 },
+        "payoutPin": { "type": "string", "maxLength": 12 },
+        "payoutToken": { "type": "string", "maxLength": 120 },
+        "checkedInAt": { "type": "string" },
+        "payoutVerifiedAt": { "type": "string" },
+        "completedAt": { "type": "string" },
+        "finalAdjustmentAmount": { "type": "number" },
+        "finalAdjustmentNote": { "type": "string", "maxLength": 240 },
+        "finalTotalPaid": { "type": "number" },
+        "completedReceiptId": { "type": "string", "maxLength": 40 },
         "isPublic": { "type": "boolean" }
       },
       "required": ["id", "employerId", "title", "status", "isPublic"]
@@ -217,12 +254,191 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "payerUid", "recipientUid", "purpose", "amount", "status"]
+    },
+    "PaymentRequest": {
+      "title": "PaymentRequest",
+      "description": "UPI wallet top-up and subscription verification requests synced in real time to Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 100 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "purpose": { "type": "string", "maxLength": 40 },
+        "planId": { "type": "string", "maxLength": 80 },
+        "planName": { "type": "string", "maxLength": 100 },
+        "originalAmount": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "finalAmount": { "type": "number" },
+        "adminUpiId": { "type": "string", "maxLength": 120 },
+        "userUpiId": { "type": "string", "maxLength": 120 },
+        "utrNumber": { "type": "string", "maxLength": 80 },
+        "receiptImageUrl": { "type": "string", "maxLength": 90000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "reviewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "purpose", "finalAmount", "utrNumber", "status"]
+    },
+    "DriveMedia": {
+      "title": "DriveMedia",
+      "description": "Google Drive image metadata mirrored in Firestore for fast live fetch, update, and delete sync.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 48 },
+        "name": { "type": "string", "maxLength": 160 },
+        "mimeType": { "type": "string", "maxLength": 80 },
+        "size": { "type": "string", "maxLength": 32 },
+        "folderId": { "type": "string", "maxLength": 160 },
+        "folderName": { "type": "string", "maxLength": 120 },
+        "webViewLink": { "type": "string", "maxLength": 500 },
+        "thumbnailLink": { "type": "string", "maxLength": 90000 },
+        "isPublic": { "type": "boolean" },
+        "createdTime": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "category", "name", "isPublic"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Co-Admin and Prime Admin accounts indexed by UID or stable admin ID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "designation": { "type": "string", "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 240 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["active", "suspended", "revoked"] },
+        "isBootstrap": { "type": "boolean" },
+        "addedBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "displayName", "email", "status"]
+    },
+    "AdminInvite": {
+      "title": "AdminInvite",
+      "description": "Email-keyed Co-Admin authorization records for immediate Google Sign-In admin promotion.",
+      "type": "object",
+      "properties": {
+        "emailKey": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "designation": { "type": "string", "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 240 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["active", "suspended", "revoked"] },
+        "addedBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["emailKey", "email", "displayName", "status"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Wallet ledger transaction record stored in Firestore for instant cross-device wallet balance & chart sync.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "participantIds": { "type": "array" },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 48 },
+        "method": { "type": "string", "enum": ["upi", "card", "wallet"] },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "held", "disputed", "refunded"] },
+        "reference": { "type": "string", "maxLength": 120 },
+        "label": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fromUid", "toUid", "participantIds", "type", "method", "amount", "status"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global platform appearance defaults and commerce fee toggle configuration managed by Admin.",
+      "type": "object",
+      "properties": {
+        "enableJobFees": { "type": "boolean" },
+        "jobAcceptanceFeePercent": { "type": "number" },
+        "adminUpiId": { "type": "string", "maxLength": 120 },
+        "adminUpiPayeeName": { "type": "string", "maxLength": 120 },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "DeliveryPopup": {
+      "title": "DeliveryPopup",
+      "description": "One-time confirmation dialog persisted in Firestore only until delivered to the recipient, then deleted immediately to prevent wasted storage.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "kyc_approved",
+            "kyc_rejected",
+            "topup_approved",
+            "topup_rejected",
+            "withdrawal_paid",
+            "withdrawal_rejected",
+            "subscription_approved",
+            "subscription_rejected",
+            "referral_used",
+            "referral_bonus",
+            "wallet_adjusted"
+          ]
+        },
+        "tone": { "type": "string", "enum": ["confirm", "success", "info", "destructive"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "details": { "type": "array" },
+        "amount": { "type": "number" },
+        "targetView": { "type": "string", "maxLength": 64 },
+        "targetSection": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUid", "senderUid", "category", "tone", "title", "description", "details", "createdAt"]
+    },
+    "MailMessage": {
+      "title": "MailMessage",
+      "description": "Email notification queue document compatible with Firebase Trigger Email from Firestore extension.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "to": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "eventType": {
+          "type": "string",
+          "enum": ["job_application_received", "job_application_approved", "wallet_transaction"]
+        },
+        "eventKey": { "type": "string", "maxLength": 120 },
+        "message": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "to", "recipientUid", "senderUid", "eventType", "message", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserPrivate" },
-      "description": "Owner/admin-only private PII profile documents created after Google Sign-In."
+      "description": "Owner/admin-only private PII, KYC, and hashed PIN profile documents created after Google Sign-In."
     },
     "/users_public/{userId}": {
       "schema": { "$ref": "#/entities/UserPublic" },
@@ -263,6 +479,38 @@
     "/wallet_payments/{paymentId}": {
       "schema": { "$ref": "#/entities/WalletPayment" },
       "description": "Optional wallet-based payment ledger records accessible to payer, recipient, and admin."
+    },
+    "/payment_requests/{reqId}": {
+      "schema": { "$ref": "#/entities/PaymentRequest" },
+      "description": "UPI wallet and subscription verification requests synced in real time to Admin."
+    },
+    "/drive_media/{fileId}": {
+      "schema": { "$ref": "#/entities/DriveMedia" },
+      "description": "Google Drive media index mirrored in Firestore for instant fetch, update, and delete synchronization."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Registered Co-Admins and Prime Admin records."
+    },
+    "/admin_emails/{emailKey}": {
+      "schema": { "$ref": "#/entities/AdminInvite" },
+      "description": "Normalized email-keyed Co-Admin authorization records for Google Sign-In recognition."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Real-time wallet ledger transactions accessible to participating users and Admin."
+    },
+    "/app_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Global appearance defaults and commerce fee settings persisted by Admin."
+    },
+    "/delivery_popups/{popupId}": {
+      "schema": { "$ref": "#/entities/DeliveryPopup" },
+      "description": "Transient confirmation popups retained until delivered to recipient, then immediately deleted."
+    },
+    "/mail/{mailId}": {
+      "schema": { "$ref": "#/entities/MailMessage" },
+      "description": "Email notification queue processed by Firebase Trigger Email extension (and mirrored to Apps Script MailApp)."
     }
   }
 }
