@@ -560,7 +560,7 @@ export const AboutDeveloperView: React.FC<AboutDeveloperViewProps> = ({
                           className="group relative w-16 h-16 rounded-2xl border border-blue-400/35 bg-gradient-to-br from-blue-600 via-indigo-600 to-slate-900 flex items-center justify-center overflow-hidden shadow-[0_8px_20px_-6px_rgba(29,78,216,0.45)] hover:scale-105 active:scale-95 transition-transform shrink-0"
                         >
                           {app.iconUrl && !iconBroken ? (
-                            <img
+                            <img loading="lazy" decoding="async"
                               src={app.iconUrl}
                               alt={`${app.name} icon`}
                               referrerPolicy="no-referrer"
@@ -1147,11 +1147,12 @@ export const AboutDeveloperView: React.FC<AboutDeveloperViewProps> = ({
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 overflow-hidden flex items-center justify-center shrink-0">
                   {qrApp.iconUrl && !brokenIcons[qrApp.id] ? (
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={qrApp.iconUrl}
                       alt={qrApp.name}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
+                     
                     />
                   ) : (
                     <span className="font-display font-bold text-white">
@@ -1181,10 +1182,11 @@ export const AboutDeveloperView: React.FC<AboutDeveloperViewProps> = ({
             <div className="p-5 space-y-4">
               <div className="flex flex-col items-center justify-center gap-2 py-2">
                 {qrImageUrl ? (
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={qrImageUrl}
                     alt={`QR code for ${qrApp.name}`}
                     className="w-48 h-48 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white p-2 shadow-sm"
+                   
                   />
                 ) : (
                   <div className="w-48 h-48 rounded-2xl border border-slate-200 dark:border-slate-700 flex items-center justify-center text-xs text-slate-400">

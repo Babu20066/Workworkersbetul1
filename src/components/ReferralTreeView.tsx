@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
   ArrowUpRight,
   BadgeCheck,
@@ -151,6 +152,7 @@ export const ReferralTreeView: React.FC<ReferralTreeViewProps> = ({
   onNotify,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 300);
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [activeTab, setActiveTab] = useState<ViewTab>('tree');
@@ -175,7 +177,7 @@ export const ReferralTreeView: React.FC<ReferralTreeViewProps> = ({
 
   const filteredAdminRoots = useMemo(() => {
     if (!adminAllReport) return [];
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearchQuery.trim().toLowerCase();
     const out: Array<{ rootTree: AdminRootReferralTree; filteredNodes: ReferralTreeNode[] }> = [];
 
     for (const rootTree of adminAllReport.rootTrees) {
@@ -190,7 +192,7 @@ export const ReferralTreeView: React.FC<ReferralTreeViewProps> = ({
 
       const filteredNodes = filterTreeBranch(
         rootTree.summary.roots,
-        rootMatchesQuery ? '' : searchQuery,
+        rootMatchesQuery ? '' : debouncedSearchQuery,
         levelFilter,
         statusFilter
       );
@@ -203,17 +205,17 @@ export const ReferralTreeView: React.FC<ReferralTreeViewProps> = ({
       }
     }
     return out;
-  }, [adminAllReport, searchQuery, levelFilter, statusFilter]);
+  }, [adminAllReport, debouncedSearchQuery, levelFilter, statusFilter]);
 
   const filteredAdminLedger = useMemo(() => {
     if (!isAdmin) return [];
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearchQuery.trim().toLowerCase();
     if (!q) return adminCommissionsSource;
     return adminCommissionsSource.filter((c) => {
       const hay = `${c.referrerName || ''} ${c.referredName || ''} ${c.referralCodeUsed || ''} ${c.subscriptionPlanName || ''}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [isAdmin, adminCommissionsSource, searchQuery]);
+  }, [isAdmin, adminCommissionsSource, debouncedSearchQuery]);
 
   // Member-only computations
   const permanentReferralCode = useMemo(() => {
@@ -432,10 +434,11 @@ export const ReferralTreeView: React.FC<ReferralTreeViewProps> = ({
                   {/* Member Avatar */}
                   <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
                     {node.avatarUrl ? (
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={node.avatarUrl}
                         alt={node.displayName}
                         className="w-full h-full object-cover"
+                       
                       />
                     ) : (
                       <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
@@ -833,10 +836,11 @@ export const ReferralTreeView: React.FC<ReferralTreeViewProps> = ({
 
                         <div className="w-11 h-11 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 overflow-hidden flex items-center justify-center font-bold text-xs shrink-0">
                           {rootAvatarUrl ? (
-                            <img
+                            <img loading="lazy" decoding="async"
                               src={rootAvatarUrl}
                               alt={rootName}
                               className="w-full h-full object-cover"
+                             
                             />
                           ) : (
                             initials
@@ -1296,10 +1300,11 @@ export const ReferralTreeView: React.FC<ReferralTreeViewProps> = ({
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-12 h-12 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 overflow-hidden flex items-center justify-center font-bold text-sm shrink-0">
                 {profile?.avatarUrl ? (
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={profile.avatarUrl}
                     alt={profile.displayName}
                     className="w-full h-full object-cover"
+                   
                   />
                 ) : (
                   (getPublicDisplayName(profile) || 'YO').slice(0, 2).toUpperCase()

@@ -213,7 +213,7 @@ export const ProfileReferredByBanner: React.FC<{
       <div className="flex items-center gap-2 min-w-0">
         {directReferrer ? (
           <>
-            <img
+            <img loading="lazy" decoding="async"
               src={directReferrer.avatarUrl || ASSETS.workerAvatar}
               alt={directReferrer.displayName}
               referrerPolicy="no-referrer"
@@ -441,7 +441,7 @@ export const ProfileReferralTreeSection: React.FC<ProfileReferralTreeSectionProp
                 </span>
               )}
 
-              <img
+              <img loading="lazy" decoding="async"
                 src={node.avatarUrl || fallbackAvatar}
                 alt={node.displayName}
                 referrerPolicy="no-referrer"
@@ -600,7 +600,7 @@ export const ProfileReferralTreeSection: React.FC<ProfileReferralTreeSectionProp
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-3 flex-wrap">
                 <div className="flex items-center gap-3 min-w-0">
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={directReferrer.avatarUrl || ASSETS.workerAvatar}
                     alt={directReferrer.displayName}
                     referrerPolicy="no-referrer"
@@ -918,7 +918,7 @@ export const ProfileReferralTreeSection: React.FC<ProfileReferralTreeSectionProp
             {/* Root Node (Profile Owner) */}
             <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/40 dark:bg-indigo-950/20 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
               <div className="flex items-center gap-2.5 min-w-0">
-                <img
+                <img loading="lazy" decoding="async"
                   src={targetProfile?.avatarUrl || rootFallbackAvatar}
                   alt={memberName}
                   referrerPolicy="no-referrer"
@@ -978,11 +978,12 @@ export const ProfileReferralTreeSection: React.FC<ProfileReferralTreeSectionProp
                     onClick={() => directReferrer.uid && onSelectMember?.(directReferrer.uid)}
                     className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2 flex items-center gap-2.5 hover:border-indigo-400 transition-colors disabled:cursor-default"
                   >
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={directReferrer.avatarUrl || ASSETS.workerAvatar}
                       alt={directReferrer.displayName}
                       referrerPolicy="no-referrer"
                       className="w-8 h-8 rounded-full object-cover shrink-0"
+                     
                     />
                     <div className="text-left">
                       <div className="text-xs font-bold text-slate-900 dark:text-white">
@@ -1000,11 +1001,12 @@ export const ProfileReferralTreeSection: React.FC<ProfileReferralTreeSectionProp
               {/* Tier 1: Profile Owner Center Root */}
               <div className="flex flex-col items-center">
                 <div className="rounded-xl border-2 border-indigo-600 dark:border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/35 px-4 py-2.5 flex items-center gap-3">
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={targetProfile?.avatarUrl || rootFallbackAvatar}
                     alt={memberName}
                     referrerPolicy="no-referrer"
                     className="w-10 h-10 rounded-full object-cover shrink-0"
+                   
                   />
                   <div className="text-left">
                     <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
@@ -1033,11 +1035,12 @@ export const ProfileReferralTreeSection: React.FC<ProfileReferralTreeSectionProp
                           onClick={() => onSelectMember?.(l1.uid)}
                           className="flex items-center gap-2 min-w-0 text-left hover:underline"
                         >
-                          <img
+                          <img loading="lazy" decoding="async"
                             src={l1.avatarUrl || fb}
                             alt={l1.displayName}
                             referrerPolicy="no-referrer"
                             className="w-8 h-8 rounded-full object-cover shrink-0"
+                           
                           />
                           <div className="min-w-0">
                             <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
@@ -1114,7 +1117,7 @@ export const ProfileReferralTreeSection: React.FC<ProfileReferralTreeSectionProp
                     className="py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 px-1.5 rounded-lg transition-colors"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={node.avatarUrl || fb}
                         alt={node.displayName}
                         referrerPolicy="no-referrer"

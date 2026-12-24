@@ -336,10 +336,11 @@ export const UpiPaymentModal: React.FC<UpiPaymentModalProps> = ({
             <div className="flex flex-col sm:flex-row items-center gap-4">
               <div className="w-36 h-36 rounded-xl bg-white p-2 border border-slate-200 shadow-sm flex items-center justify-center shrink-0">
                 {qrDataUrl ? (
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={qrDataUrl}
                     alt={`UPI QR for ${formatINR(safeFinalAmount)}`}
                     className="w-full h-full object-contain"
+                   
                   />
                 ) : (
                   <Loader2 className="w-6 h-6 animate-spin text-slate-400" />
@@ -442,10 +443,11 @@ export const UpiPaymentModal: React.FC<UpiPaymentModalProps> = ({
 
               {receiptUrl ? (
                 <div className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/40 dark:bg-emerald-950/20 p-3 flex items-center gap-3">
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={receiptUrl}
                     alt="UPI Payment Receipt"
                     className="w-16 h-16 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                   
                   />
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">

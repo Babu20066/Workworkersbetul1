@@ -2255,11 +2255,12 @@ export const PostJobModal: React.FC<PostJobModalProps> = ({
                               key={photo.id}
                               className="relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                             >
-                              <img
+                              <img loading="lazy" decoding="async"
                                 src={photo.url}
                                 alt={photo.caption || `Work photo ${idx + 1}`}
                                 referrerPolicy="no-referrer"
                                 className="w-full h-24 object-cover bg-slate-100 dark:bg-slate-800"
+                               
                               />
                               {st === 'uploading' && (
                                 <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-indigo-600/90 text-white text-[10px] font-semibold">
@@ -2348,11 +2349,12 @@ export const PostJobModal: React.FC<PostJobModalProps> = ({
                                 }}
                                 className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-indigo-500 disabled:opacity-50 shrink-0"
                               >
-                                <img
+                                <img loading="lazy" decoding="async"
                                   src={thumb}
                                   alt={photo.name}
                                   referrerPolicy="no-referrer"
                                   className="w-6 h-6 rounded object-cover bg-slate-100"
+                                 
                                 />
                                 <span className="max-w-[100px] truncate">{photo.name}</span>
                               </button>

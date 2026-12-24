@@ -671,7 +671,7 @@ export const NetworkView: React.FC<NetworkViewProps> = ({
                   </div>
 
                   <div className="flex items-start gap-3">
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={
                         member.avatarUrl ||
                         (effectiveIdentity === 'shop_owner'

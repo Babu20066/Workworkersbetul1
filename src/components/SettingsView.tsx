@@ -2262,7 +2262,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onClick={() => onSelectSection('profile')}
             className="w-full p-4 flex items-center gap-3.5 text-left app-row-tap"
           >
-            <img
+            <img loading="lazy" decoding="async"
               src={publicProfile?.avatarUrl || userPhotoURL || ASSETS.workerAvatar}
               alt={userDisplayName}
               referrerPolicy="no-referrer"

@@ -95,11 +95,12 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
         <div className="relative px-5 py-4 bg-gradient-to-br from-blue-700 via-blue-600 to-indigo-700 text-white border-b border-blue-400/30 shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <img
+              <img loading="lazy" decoding="async"
                 src="/pwa-192x192.png"
                 alt="Work Workers App Icon"
                 referrerPolicy="no-referrer"
                 className="w-11 h-11 rounded-2xl border border-white/30 object-cover shadow-[0_4px_12px_rgba(15,23,42,0.3)] shrink-0"
+               
               />
               <div className="min-w-0">
                 <h2
@@ -168,11 +169,12 @@ export const ShareAppModal: React.FC<ShareAppModalProps> = ({
           {/* Rich Social Link Preview Card (shows icon image attached to shared links) */}
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 overflow-hidden shadow-sm">
             <div className="flex items-stretch gap-3 p-2.5">
-              <img
+              <img loading="lazy" decoding="async"
                 src="/og-share.jpg"
                 alt="Work Workers Link Preview Card"
                 referrerPolicy="no-referrer"
                 className="w-24 h-16 sm:w-28 sm:h-[68px] rounded-xl object-cover shrink-0 border border-slate-200/80 dark:border-slate-800"
+               
               />
               <div className="min-w-0 flex-1 flex flex-col justify-center">
                 <div className="text-xs font-bold text-slate-900 dark:text-white truncate">

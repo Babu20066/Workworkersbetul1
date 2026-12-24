@@ -241,7 +241,7 @@ export const ProfileHistoryDrawer: React.FC<ProfileHistoryDrawerProps> = ({
         {/* Header */}
         <div className="px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0">
-            <img
+            <img loading="lazy" decoding="async"
               src={
                 profile?.avatarUrl ||
                 (resolveEffectiveNetworkIdentity(profile) === 'shop_owner'
@@ -455,10 +455,11 @@ export const ProfileHistoryDrawer: React.FC<ProfileHistoryDrawerProps> = ({
                       }}
                       className="aspect-square rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900"
                     >
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={photo.url}
                         alt={photo.caption || displayName}
                         className="w-full h-full object-cover"
+                       
                       />
                     </button>
                   ))}

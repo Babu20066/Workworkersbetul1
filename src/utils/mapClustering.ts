@@ -129,9 +129,9 @@ export function clusterMarkersForViewport<T extends ClusterableItem>(
   }
 
   const zoom = Number.isFinite(options.zoom) ? Math.max(1, Math.min(20, options.zoom)) : 13;
-  const cellSizePx = options.cellSizePx ?? 62;
+  const cellSizePx = options.cellSizePx ?? 68;
   const maxClusterZoom = options.maxClusterZoom ?? 15;
-  const boundsPadRatio = options.boundsPadRatio ?? 0.2;
+  const boundsPadRatio = options.boundsPadRatio ?? 0.15;
   const bounds = options.bounds || null;
   const alwaysInclude = options.alwaysIncludeIds;
 

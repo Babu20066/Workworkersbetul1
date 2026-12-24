@@ -426,7 +426,7 @@ export const DeveloperAppsManager: React.FC<DeveloperAppsManagerProps> = ({
         <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 flex flex-col sm:flex-row items-start sm:items-center gap-4">
           <div className="w-16 h-16 rounded-2xl border border-slate-200 dark:border-slate-700 bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center overflow-hidden shadow-md shrink-0">
             {form.iconUrl && !iconPreviewError ? (
-              <img
+              <img loading="lazy" decoding="async"
                 src={form.iconUrl}
                 alt={form.name || 'App icon preview'}
                 referrerPolicy="no-referrer"
@@ -783,11 +783,12 @@ export const DeveloperAppsManager: React.FC<DeveloperAppsManagerProps> = ({
                       className="w-12 h-12 rounded-xl border border-slate-200 dark:border-slate-700 bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center overflow-hidden shrink-0 hover:scale-105 transition-transform"
                     >
                       {item.iconUrl ? (
-                        <img
+                        <img loading="lazy" decoding="async"
                           src={item.iconUrl}
                           alt={item.name}
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
+                         
                         />
                       ) : (
                         <span className="font-display text-base font-extrabold text-white">

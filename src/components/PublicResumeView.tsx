@@ -399,7 +399,7 @@ export const PublicResumeView: React.FC<PublicResumeViewProps> = ({
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-4 min-w-0">
-                <img
+                <img loading="lazy" decoding="async"
                   src={profile.avatarUrl || ASSETS.workerAvatar}
                   alt={displayName}
                   referrerPolicy="no-referrer"
@@ -467,10 +467,11 @@ export const PublicResumeView: React.FC<PublicResumeViewProps> = ({
                   </div>
                 </div>
                 {qrDataUrl && (
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={qrDataUrl}
                     alt="Verification QR"
                     className="w-12 h-12 rounded border border-slate-200 bg-white p-0.5 shrink-0"
+                   
                   />
                 )}
               </div>
@@ -481,7 +482,7 @@ export const PublicResumeView: React.FC<PublicResumeViewProps> = ({
             className={`px-4 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 ${coverThemeCfg.cardHeaderBg}`}
           >
             <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-              <img
+              <img loading="lazy" decoding="async"
                 src={profile.avatarUrl || ASSETS.workerAvatar}
                 alt={displayName}
                 referrerPolicy="no-referrer"
@@ -867,11 +868,12 @@ export const PublicResumeView: React.FC<PublicResumeViewProps> = ({
                     }}
                     className="group text-left rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
                   >
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={photo.url}
                       alt={photo.caption || `Showcase photo ${idx + 1}`}
                       referrerPolicy="no-referrer"
                       className="w-full h-24 object-cover group-hover:scale-105 transition-transform"
+                     
                     />
                     {photo.caption && (
                       <div className="px-2 py-1 text-[11px] text-slate-600 dark:text-slate-300 truncate">
@@ -988,11 +990,12 @@ export const PublicResumeView: React.FC<PublicResumeViewProps> = ({
               </div>
 
               <div className="flex-1 overflow-auto p-4 bg-slate-950 flex items-center justify-center">
-                <img
+                <img loading="lazy" decoding="async"
                   src={lightboxQual?.marksheetUrl || lightboxPhoto?.url || ''}
                   alt={lightboxQual?.title || 'Document preview'}
                   style={{ transform: `scale(${zoom})`, transformOrigin: 'center center' }}
                   className="max-w-full max-h-[74vh] object-contain transition-transform duration-150 rounded-lg"
+                 
                 />
               </div>
             </div>
@@ -1026,7 +1029,7 @@ export const PublicResumeView: React.FC<PublicResumeViewProps> = ({
 
               {qrDataUrl && (
                 <div className="flex flex-col items-center p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950">
-                  <img src={qrDataUrl} alt="Resume QR Code" className="w-48 h-48 rounded-lg bg-white p-2" />
+                  <img loading="lazy" decoding="async" src={qrDataUrl} alt="Resume QR Code" className="w-48 h-48 rounded-lg bg-white p-2" />
                   <div className="text-xs font-semibold text-slate-700 dark:text-slate-200 mt-2">
                     Scan to view {displayName}&apos;s Verified Resume
                   </div>

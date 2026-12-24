@@ -389,10 +389,11 @@ export const JobVerificationModal: React.FC<JobVerificationModalProps> = ({
               <div className="rounded-3xl bg-white border-2 border-blue-100 dark:border-blue-900/60 p-5 flex flex-col items-center shadow-[0_12px_28px_-12px_rgba(29,78,216,0.22)]">
                 <div className="w-56 h-56 rounded-2xl bg-white p-2 border border-slate-200 flex items-center justify-center">
                   {qrDataUrl ? (
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={qrDataUrl}
                       alt={`${heading} QR Code`}
                       className="w-full h-full object-contain rounded-lg"
+                     
                     />
                   ) : (
                     <div className="flex flex-col items-center gap-2 text-slate-400">

@@ -391,10 +391,11 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
                       onClick={() => setLightboxIndex(idx)}
                       className="group relative aspect-[4/3] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 text-left focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={photo.url}
                         alt={photo.caption || `Work photo ${idx + 1}`}
                         className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
+                       
                       />
                       {photo.caption && (
                         <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/80 via-slate-950/35 to-transparent px-2.5 py-1.5">
@@ -865,10 +866,11 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
               </button>
             )}
 
-            <img
+            <img loading="lazy" decoding="async"
               src={photos[lightboxIndex].url}
               alt={photos[lightboxIndex].caption || `Work photo ${lightboxIndex + 1}`}
               className="max-h-[75vh] max-w-full rounded-xl object-contain shadow-2xl"
+             
             />
 
             {photos.length > 1 && (
@@ -903,10 +905,11 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
                       : 'border-transparent opacity-60 hover:opacity-90'
                   }`}
                 >
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={photo.url}
                     alt={photo.caption || `Thumbnail ${idx + 1}`}
                     className="w-full h-full object-cover"
+                   
                   />
                 </button>
               ))}

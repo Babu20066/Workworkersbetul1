@@ -867,7 +867,7 @@ export const WalletView: React.FC<WalletViewProps> = ({
                         }
                         className="relative group rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 max-h-64 w-full flex items-center justify-center bg-white dark:bg-slate-900"
                       >
-                        <img
+                        <img loading="lazy" decoding="async"
                           src={displayReceiptUrl}
                           alt="Uploaded payment receipt screenshot"
                           referrerPolicy="no-referrer"
@@ -1272,7 +1272,7 @@ export const WalletView: React.FC<WalletViewProps> = ({
             onClick={(e) => e.stopPropagation()}
             className="flex-1 overflow-auto flex items-center justify-center"
           >
-            <img
+            <img loading="lazy" decoding="async"
               src={lightboxImage.url}
               alt={lightboxImage.title}
               referrerPolicy="no-referrer"
@@ -1281,6 +1281,7 @@ export const WalletView: React.FC<WalletViewProps> = ({
                 transition: 'transform 180ms cubic-bezier(0.16, 1, 0.3, 1)',
               }}
               className="max-h-[80vh] max-w-full object-contain rounded-xl shadow-2xl"
+             
             />
           </div>
         </div>

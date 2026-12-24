@@ -326,11 +326,12 @@ export const ProfileOnboardingModal: React.FC<ProfileOnboardingModalProps> = ({
           <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-gradient-to-r from-blue-50/80 via-white to-emerald-50/70 dark:from-slate-900 dark:via-slate-900 dark:to-slate-900">
             <div className="flex items-center gap-3 min-w-0">
               {avatarSrc ? (
-                <img
+                <img loading="lazy" decoding="async"
                   src={avatarSrc}
                   alt={user.displayName}
                   referrerPolicy="no-referrer"
                   className="w-11 h-11 rounded-2xl object-cover border-2 border-white shadow-sm shrink-0"
+                 
                 />
               ) : (
                 <div className="w-11 h-11 rounded-2xl bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">

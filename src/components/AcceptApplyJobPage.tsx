@@ -768,7 +768,7 @@ export const AcceptApplyJobPage: React.FC<AcceptApplyJobPageProps> = ({
           {/* Applicant Profile & Resume Snapshot */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <img
+              <img loading="lazy" decoding="async"
                 src={myPublicProfile?.avatarUrl || ASSETS.workerAvatar}
                 alt={getPublicDisplayName(myPublicProfile)}
                 referrerPolicy="no-referrer"

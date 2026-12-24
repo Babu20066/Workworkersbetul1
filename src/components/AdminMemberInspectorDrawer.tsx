@@ -363,7 +363,7 @@ export const AdminMemberInspectorDrawer: React.FC<AdminMemberInspectorDrawerProp
           <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 shrink-0 space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <img
+                <img loading="lazy" decoding="async"
                   src={profile?.avatarUrl || ASSETS.workerAvatar}
                   alt={memberName}
                   referrerPolicy="no-referrer"
@@ -880,7 +880,7 @@ export const AdminMemberInspectorDrawer: React.FC<AdminMemberInspectorDrawerProp
                                   title={`Zoom & inspect ${doc.label}`}
                                 >
                                   {canRender ? (
-                                    <img
+                                    <img loading="lazy" decoding="async"
                                       src={doc.url}
                                       alt={doc.label}
                                       referrerPolicy="no-referrer"

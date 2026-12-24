@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -1163,7 +1163,7 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
         <div className="px-4 sm:px-6 pb-5 -mt-12 sm:-mt-14 relative z-10 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div className="flex items-end gap-3.5 sm:gap-4 min-w-0">
             <div className="relative shrink-0">
-              <img
+              <img loading="lazy" decoding="async"
                 src={stagedAvatarPreview || publicProfile.avatarUrl || ASSETS.workerAvatar}
                 alt={getPublicDisplayName(publicProfile)}
                 referrerPolicy="no-referrer"
@@ -2328,11 +2328,12 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
                     className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-slate-950/50 flex flex-col"
                   >
                     <div className="relative">
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={photo.url}
                         alt={photo.caption || `Profile photo ${idx + 1}`}
                         referrerPolicy="no-referrer"
                         className="w-full h-40 object-cover bg-slate-100 dark:bg-slate-800"
+                       
                       />
                       <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-slate-950/75 text-white text-[10px] font-mono tabular-nums">
                         Photo #{idx + 1}
@@ -2551,10 +2552,11 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
 
               {qMarksheetUrl && (
                 <div className="flex items-center gap-3 p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20">
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={qMarksheetUrl}
                     alt="Marksheet preview"
                     className="w-16 h-12 object-cover rounded-lg border border-slate-200 dark:border-slate-700"
+                   
                   />
                   <div className="text-xs text-emerald-800 dark:text-emerald-300">
                     Marksheet image attached and ready for Resume viewer icon.
@@ -2892,10 +2894,11 @@ export const ProfileEditorPanel: React.FC<ProfileEditorPanelProps> = ({
               </button>
             </div>
             <div className="p-4 bg-slate-950 flex items-center justify-center max-h-[75vh] overflow-auto">
-              <img
+              <img loading="lazy" decoding="async"
                 src={previewMarksheet.marksheetUrl}
                 alt={`${previewMarksheet.title} marksheet`}
                 className="max-w-full max-h-[68vh] object-contain rounded-lg"
+               
               />
             </div>
           </div>
@@ -3289,12 +3292,22 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedDocFocus?.nonce]);
 
-  const aadhaarCheck = validateAadhaarNumber(aadhaarInput);
-  const optAadhaarCheck = validateAadhaarNumber(optNumber);
-  const primaryOtherMeta = getKycDocumentInputMeta(idType);
-  const primaryOtherCheck = validateKycDocumentNumber(idType, otherIdNumber);
-  const optDocMeta = getKycDocumentInputMeta(effectiveOptDocType);
-  const optDocCheck = validateKycDocumentNumber(effectiveOptDocType, optNumber);
+  // Memoized strict checks avoid redundant recomputation on unrelated renders and run synchronously on submit
+  const aadhaarCheck = useMemo(() => validateAadhaarNumber(aadhaarInput), [aadhaarInput]);
+  const optAadhaarCheck = useMemo(() => validateAadhaarNumber(optNumber), [optNumber]);
+  const primaryOtherMeta = useMemo(() => getKycDocumentInputMeta(idType), [idType]);
+  const primaryOtherCheck = useMemo(
+    () => validateKycDocumentNumber(idType, otherIdNumber),
+    [idType, otherIdNumber]
+  );
+  const optDocMeta = useMemo(
+    () => getKycDocumentInputMeta(effectiveOptDocType),
+    [effectiveOptDocType]
+  );
+  const optDocCheck = useMemo(
+    () => validateKycDocumentNumber(effectiveOptDocType, optNumber),
+    [effectiveOptDocType, optNumber]
+  );
 
   const showSuccess = (msg: string) => {
     setErrorMsg(null);
@@ -3865,11 +3878,12 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
                           <span>{item.label}</span>
                           <Lock className="w-3 h-3 opacity-75" />
                         </div>
-                        <img
+                        <img loading="lazy" decoding="async"
                           src={item.url}
                           alt={item.label}
                           referrerPolicy="no-referrer"
                           className="w-full h-32 object-cover bg-slate-100 dark:bg-slate-800"
+                         
                         />
                       </div>
                     ))}
@@ -4436,11 +4450,12 @@ export const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({
                       </div>
 
                       {hasImg ? (
-                        <img
+                        <img loading="lazy" decoding="async"
                           src={item.url}
                           alt={item.title}
                           referrerPolicy="no-referrer"
                           className="w-full h-32 object-cover bg-slate-100 dark:bg-slate-800"
+                         
                         />
                       ) : (
                         <button

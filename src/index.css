@@ -1343,12 +1343,22 @@ html:not(.dark)[data-accent="slate"] .app-sidebar-deep-slate {
   transition: margin-top 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Lightweight scroll containment without content-visibility height jumps */
+/* 2D viewport culling for smooth 60 FPS scrolling on long job & admin lists */
 .job-card-perf {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 196px;
   contain: layout style;
 }
 
 .job-list-row-perf {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
+  contain: layout style;
+}
+
+.perf-list-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
   contain: layout style;
 }
 
@@ -1452,10 +1462,10 @@ main.app-workspace-main article.job-card-animated:active {
 
 .job-card-thumb-img {
   transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
 }
 
 .job-card-animated:hover .job-card-thumb-img {
+  will-change: transform;
   transform: scale(1.07);
 }
 

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -353,6 +354,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   // User Control filters & 360-degree Slide-Over Member Inspector state
   const [userSearch, setUserSearch] = useState('');
   const [userFilter, setUserFilter] = useState<'all' | 'pro' | 'pending_kyc' | 'suspended'>('all');
+  const debouncedKycSearch = useDebouncedValue(kycSearch, 300);
+  const debouncedPaymentSearch = useDebouncedValue(paymentSearch, 300);
+  const debouncedReferralSearch = useDebouncedValue(referralSearch, 300);
+  const debouncedWalletSearch = useDebouncedValue(walletSearch, 300);
+  const debouncedUserSearch = useDebouncedValue(userSearch, 300);
   const [inspectedMember, setInspectedMember] = useState<{
     uid: string;
     tab: MemberInspectorTab;
@@ -644,142 +650,192 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const verifiedKycUsers = nonAdminUsers.filter((u) => u.verificationStatus === 'verified');
   const rejectedKycUsers = nonAdminUsers.filter((u) => u.verificationStatus === 'rejected');
 
-  const filteredKycUsers = nonAdminUsers
-    .filter((u) => {
-      if (kycFilter === 'pending')
-        return u.verificationStatus === 'pending' || hasPendingExtraKycDocs(u);
-      if (kycFilter === 'verified') return u.verificationStatus === 'verified';
-      if (kycFilter === 'rejected') return u.verificationStatus === 'rejected';
-      return true;
-    })
-    .filter((u) => {
-      if (!kycSearch.trim()) return true;
-      const q = kycSearch.trim().toLowerCase();
-      const prof = profileByUid[u.uid];
-      const hay = `${prof?.displayName || ''} ${u.email || ''} ${u.phone || ''} ${u.idType || ''} ${u.idLastFour || ''} ${u.aadhaarMasked || ''}`.toLowerCase();
-      return hay.includes(q);
-    });
+  const filteredKycUsers = useMemo(() => {
+    const q = debouncedKycSearch.trim().toLowerCase();
+    return nonAdminUsers
+      .filter((u) => {
+        if (kycFilter === 'pending')
+          return u.verificationStatus === 'pending' || hasPendingExtraKycDocs(u);
+        if (kycFilter === 'verified') return u.verificationStatus === 'verified';
+        if (kycFilter === 'rejected') return u.verificationStatus === 'rejected';
+        return true;
+      })
+      .filter((u) => {
+        if (!q) return true;
+        const prof = profileByUid[u.uid];
+        const hay = `${prof?.displayName || ''} ${u.email || ''} ${u.phone || ''} ${u.idType || ''} ${u.idLastFour || ''} ${u.aadhaarMasked || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+  }, [nonAdminUsers, kycFilter, debouncedKycSearch, profileByUid]);
 
   // Qualifications datasets
-  const pendingQualsCount = allQualifications.filter(
-    (item) => item.qual.status !== 'approved' && item.qual.status !== 'rejected'
-  ).length;
-  const filteredQuals = allQualifications.filter((item) => {
-    const st = item.qual.status || 'pending';
-    if (qualFilter === 'pending') return st !== 'approved' && st !== 'rejected';
-    if (qualFilter === 'approved') return st === 'approved';
-    if (qualFilter === 'rejected') return st === 'rejected';
-    return true;
-  });
+  const pendingQualsCount = useMemo(
+    () =>
+      allQualifications.filter(
+        (item) => item.qual.status !== 'approved' && item.qual.status !== 'rejected'
+      ).length,
+    [allQualifications]
+  );
+  const filteredQuals = useMemo(
+    () =>
+      allQualifications.filter((item) => {
+        const st = item.qual.status || 'pending';
+        if (qualFilter === 'pending') return st !== 'approved' && st !== 'rejected';
+        if (qualFilter === 'approved') return st === 'approved';
+        if (qualFilter === 'rejected') return st === 'rejected';
+        return true;
+      }),
+    [allQualifications, qualFilter]
+  );
 
   // Split incoming UPI payments vs outgoing User Withdrawal Requests
-  const incomingPayments = effectivePaymentRequests.filter(
-    (p) => p.purpose !== 'withdrawal_request'
+  const incomingPayments = useMemo(
+    () => effectivePaymentRequests.filter((p) => p.purpose !== 'withdrawal_request'),
+    [effectivePaymentRequests]
   );
-  const pendingIncomingPayments = incomingPayments.filter((p) => p.status === 'pending');
-  const paymentSearchNorm = paymentSearch.trim().toLowerCase();
-  const filteredIncomingPayments = (
-    paymentFilter === 'pending'
-      ? pendingIncomingPayments
-      : [...incomingPayments].sort(
-          (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
-        )
-  ).filter((p) => {
-    if (!paymentSearchNorm) return true;
-    return (
-      (p.userName || '').toLowerCase().includes(paymentSearchNorm) ||
-      (p.userEmail || '').toLowerCase().includes(paymentSearchNorm) ||
-      (p.utrNumber || '').toLowerCase().includes(paymentSearchNorm) ||
-      (p.planName || '').toLowerCase().includes(paymentSearchNorm)
-    );
-  });
-
-  const referralSearchNorm = referralSearch.trim().toLowerCase();
-  const filteredCommissions = effectiveCommissions.filter((c) => {
-    if (!referralSearchNorm) return true;
-    return (
-      (c.referrerName || '').toLowerCase().includes(referralSearchNorm) ||
-      (c.referredName || '').toLowerCase().includes(referralSearchNorm) ||
-      (c.referrerUpiId || '').toLowerCase().includes(referralSearchNorm) ||
-      (c.payoutReference || '').toLowerCase().includes(referralSearchNorm) ||
-      (c.subscriptionPlanName || '').toLowerCase().includes(referralSearchNorm)
-    );
-  });
-
-  const withdrawalRequests = effectivePaymentRequests.filter(
-    (p) => p.purpose === 'withdrawal_request'
+  const pendingIncomingPayments = useMemo(
+    () => incomingPayments.filter((p) => p.status === 'pending'),
+    [incomingPayments]
   );
-  const pendingWithdrawalRequests = withdrawalRequests.filter((p) => p.status === 'pending');
-  const filteredWithdrawalRequests =
-    withdrawalFilter === 'pending'
-      ? pendingWithdrawalRequests
-      : [...withdrawalRequests].sort(
-          (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+  const paymentSearchNorm = debouncedPaymentSearch.trim().toLowerCase();
+  const filteredIncomingPayments = useMemo(
+    () =>
+      (paymentFilter === 'pending'
+        ? pendingIncomingPayments
+        : [...incomingPayments].sort(
+            (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+          )
+      ).filter((p) => {
+        if (!paymentSearchNorm) return true;
+        return (
+          (p.userName || '').toLowerCase().includes(paymentSearchNorm) ||
+          (p.userEmail || '').toLowerCase().includes(paymentSearchNorm) ||
+          (p.utrNumber || '').toLowerCase().includes(paymentSearchNorm) ||
+          (p.planName || '').toLowerCase().includes(paymentSearchNorm)
         );
+      }),
+    [paymentFilter, pendingIncomingPayments, incomingPayments, paymentSearchNorm]
+  );
 
-  // User Wallets Directory rows
-  const memberWalletRows = nonAdminUsers
-    .map((u) => {
+  const referralSearchNorm = debouncedReferralSearch.trim().toLowerCase();
+  const filteredCommissions = useMemo(
+    () =>
+      effectiveCommissions.filter((c) => {
+        if (!referralSearchNorm) return true;
+        return (
+          (c.referrerName || '').toLowerCase().includes(referralSearchNorm) ||
+          (c.referredName || '').toLowerCase().includes(referralSearchNorm) ||
+          (c.referrerUpiId || '').toLowerCase().includes(referralSearchNorm) ||
+          (c.payoutReference || '').toLowerCase().includes(referralSearchNorm) ||
+          (c.subscriptionPlanName || '').toLowerCase().includes(referralSearchNorm)
+        );
+      }),
+    [effectiveCommissions, referralSearchNorm]
+  );
+
+  const withdrawalRequests = useMemo(
+    () => effectivePaymentRequests.filter((p) => p.purpose === 'withdrawal_request'),
+    [effectivePaymentRequests]
+  );
+  const pendingWithdrawalRequests = useMemo(
+    () => withdrawalRequests.filter((p) => p.status === 'pending'),
+    [withdrawalRequests]
+  );
+  const filteredWithdrawalRequests = useMemo(
+    () =>
+      withdrawalFilter === 'pending'
+        ? pendingWithdrawalRequests
+        : [...withdrawalRequests].sort(
+            (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+          ),
+    [withdrawalFilter, pendingWithdrawalRequests, withdrawalRequests]
+  );
+
+  // Memoize expensive per-user wallet metric aggregations so typing/tabbing never stalls the main thread
+  const baseMemberWalletRows = useMemo(
+    () =>
+      nonAdminUsers.map((u) => {
+        const prof = profileByUid[u.uid];
+        const metrics = computeWalletMetrics(
+          u.uid,
+          transactions,
+          effectiveCommissions,
+          effectivePaymentRequests,
+          instantReferralTransfers
+        );
+        const pendingReqs = pendingWithdrawalRequests.filter((r) => r.uid === u.uid);
+        return {
+          user: u,
+          profile: prof,
+          metrics,
+          pendingReqs,
+        };
+      }),
+    [
+      nonAdminUsers,
+      profileByUid,
+      transactions,
+      effectiveCommissions,
+      effectivePaymentRequests,
+      instantReferralTransfers,
+      pendingWithdrawalRequests,
+    ]
+  );
+
+  const memberWalletRows = useMemo(() => {
+    const q = debouncedWalletSearch.trim().toLowerCase();
+    return baseMemberWalletRows
+      .filter((row) => {
+        if (
+          walletDirFilter === 'positive' &&
+          row.metrics.availableBalance <= 0 &&
+          (row.metrics.pendingWithdrawalHold || 0) <= 0
+        ) {
+          return false;
+        }
+        if (walletDirFilter === 'pending_request' && row.pendingReqs.length === 0) {
+          return false;
+        }
+        if (q) {
+          const hay = `${row.profile?.displayName || ''} ${row.user.email || ''} ${row.user.phone || ''} ${row.user.upiId || ''} ${row.profile?.city || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (b.pendingReqs.length !== a.pendingReqs.length) {
+          return b.pendingReqs.length - a.pendingReqs.length;
+        }
+        return b.metrics.availableBalance - a.metrics.availableBalance;
+      });
+  }, [baseMemberWalletRows, walletDirFilter, debouncedWalletSearch]);
+
+  const pendingCommissions = useMemo(
+    () => effectiveCommissions.filter((c) => c.payoutStatus !== 'upi_transferred'),
+    [effectiveCommissions]
+  );
+  const disputedJobs = useMemo(
+    () =>
+      effectiveJobs.filter(
+        (j) => j.escrowStatus === 'disputed' && !optimisticDisputesResolved[j.id]
+      ),
+    [effectiveJobs, optimisticDisputesResolved]
+  );
+
+  const filteredUsers = useMemo(() => {
+    const q = debouncedUserSearch.trim().toLowerCase();
+    return effectiveUsers.filter((u) => {
       const prof = profileByUid[u.uid];
-      const metrics = computeWalletMetrics(
-        u.uid,
-        transactions,
-        effectiveCommissions,
-        effectivePaymentRequests,
-        instantReferralTransfers
-      );
-      const pendingReqs = pendingWithdrawalRequests.filter((r) => r.uid === u.uid);
-      return {
-        user: u,
-        profile: prof,
-        metrics,
-        pendingReqs,
-      };
-    })
-    .filter((row) => {
-      if (
-        walletDirFilter === 'positive' &&
-        row.metrics.availableBalance <= 0 &&
-        (row.metrics.pendingWithdrawalHold || 0) <= 0
-      ) {
-        return false;
-      }
-      if (walletDirFilter === 'pending_request' && row.pendingReqs.length === 0) {
-        return false;
-      }
-      if (walletSearch.trim()) {
-        const q = walletSearch.trim().toLowerCase();
-        const hay = `${row.profile?.displayName || ''} ${row.user.email || ''} ${row.user.phone || ''} ${row.user.upiId || ''} ${row.profile?.city || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+      if (userFilter === 'pro' && prof?.subscriptionStatus !== 'active') return false;
+      if (userFilter === 'pending_kyc' && (u.verificationStatus !== 'pending' || isAccountAdmin(u))) return false;
+      if (userFilter === 'suspended' && u.accountStatus !== 'suspended') return false;
+      if (q) {
+        const haystack = `${prof?.displayName || ''} ${u.email || ''} ${u.phone || ''} ${prof?.city || ''}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
       }
       return true;
-    })
-    .sort((a, b) => {
-      if (b.pendingReqs.length !== a.pendingReqs.length) {
-        return b.pendingReqs.length - a.pendingReqs.length;
-      }
-      return b.metrics.availableBalance - a.metrics.availableBalance;
     });
-
-  const pendingCommissions = effectiveCommissions.filter(
-    (c) => c.payoutStatus !== 'upi_transferred'
-  );
-  const disputedJobs = effectiveJobs.filter(
-    (j) => j.escrowStatus === 'disputed' && !optimisticDisputesResolved[j.id]
-  );
-
-  const filteredUsers = effectiveUsers.filter((u) => {
-    const prof = profileByUid[u.uid];
-    if (userFilter === 'pro' && prof?.subscriptionStatus !== 'active') return false;
-    if (userFilter === 'pending_kyc' && (u.verificationStatus !== 'pending' || isAccountAdmin(u))) return false;
-    if (userFilter === 'suspended' && u.accountStatus !== 'suspended') return false;
-    if (userSearch.trim()) {
-      const q = userSearch.trim().toLowerCase();
-      const haystack = `${prof?.displayName || ''} ${u.email || ''} ${u.phone || ''} ${prof?.city || ''}`.toLowerCase();
-      if (!haystack.includes(q)) return false;
-    }
-    return true;
-  });
+  }, [effectiveUsers, profileByUid, userFilter, debouncedUserSearch]);
 
   const openManageUser = (
     u: PrivateUser,
@@ -859,7 +915,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 title={`Inspect ${doc.label}`}
               >
                 {canRender ? (
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={doc.url}
                     alt={doc.label}
                     referrerPolicy="no-referrer"
@@ -2841,11 +2897,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             className="w-20 h-20 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 shrink-0 hover:opacity-90"
                             title="Preview uploaded certificate / marksheet"
                           >
-                            <img
+                            <img loading="lazy" decoding="async"
                               src={qual.marksheetUrl}
                               alt={qual.title}
                               referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
+                             
                             />
                           </button>
                         )}
@@ -3090,11 +3147,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             className="w-20 h-20 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 shrink-0 hover:opacity-90"
                             title="Inspect receipt fullscreen"
                           >
-                            <img
+                            <img loading="lazy" decoding="async"
                               src={req.receiptImageUrl}
                               alt={`Receipt UTR ${req.utrNumber}`}
                               referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
+                             
                             />
                           </button>
                         )}
@@ -4861,7 +4919,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               onClick={(e) => e.stopPropagation()}
               className="flex-1 w-full flex items-center justify-center overflow-auto"
             >
-              <img
+              <img loading="lazy" decoding="async"
                 src={receiptPreview.url}
                 alt={receiptPreview.title}
                 referrerPolicy="no-referrer"
@@ -4870,6 +4928,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   transition: 'transform 160ms ease',
                 }}
                 className="max-h-[78vh] max-w-full rounded-xl object-contain shadow-2xl"
+               
               />
             </div>
           </div>

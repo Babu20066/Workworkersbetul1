@@ -49,11 +49,12 @@ export const PWAInstallPanel: React.FC<InstallGuideContentProps> = ({ onClose })
     <div className="space-y-4">
       {/* App Identity Header */}
       <div className="flex items-center gap-3.5 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70">
-        <img
+        <img loading="lazy" decoding="async"
           src="/pwa-192x192.png"
           alt="Work Workers App Icon"
           referrerPolicy="no-referrer"
           className="w-12 h-12 rounded-xl shadow-sm shrink-0 object-cover"
+         
         />
         <div className="min-w-0 flex-1">
           <div className="font-display text-sm font-bold text-slate-900 dark:text-white">

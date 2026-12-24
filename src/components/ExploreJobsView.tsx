@@ -72,6 +72,7 @@ import {
   ExploreCardsSkeleton,
   ExploreListSkeleton,
 } from './ViewSkeleton';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { buildJobCategoryGroups, normalizeJobCategory, type JobCategoryGroup } from '../utils/jobGroups';
 import {
   TOP_MAP_HALF_PCT,
@@ -123,7 +124,7 @@ const GooglePlacesAreaSuggestions: React.FC<{
   query: string;
   languageCode: string;
   onSelectPlace: (area: SearchAreaFocus) => void;
-}> = ({ query, languageCode, onSelectPlace }) => {
+}> = React.memo(({ query, languageCode, onSelectPlace }) => {
   const [placesLib, setPlacesLib] = useState<google.maps.PlacesLibrary | null>(null);
   const [suggestions, setSuggestions] = useState<google.maps.places.AutocompleteSuggestion[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -291,7 +292,7 @@ const GooglePlacesAreaSuggestions: React.FC<{
       })}
     </div>
   );
-};
+});
 
 interface ExploreJobsViewProps {
   jobs: Job[];
@@ -452,7 +453,12 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
   const hoverPinRafRef = useRef<ReturnType<typeof createRafThrottle<[string]>> | null>(null);
   const mapJobsDebounceRef = useRef<number>(0);
   const mapJobsRafRef = useRef<ReturnType<typeof createRafThrottle<[Job[]]>> | null>(null);
-  const deferredSearch = useDeferredValue(search);
+  // Debounce search/area inputs (320ms) so typing stays 60 FPS with zero heavy filtering per keystroke
+  const debouncedSearch = useDebouncedValue(search, 320);
+  const debouncedAreaInput = useDebouncedValue(areaInput, 300);
+  const deferredSearch = useDeferredValue(debouncedSearch);
+  const [visibleJobLimit, setVisibleJobLimit] = useState<number>(24);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const isSearchExpanded = isKeywordFocused || isAreaFocused || areaDropdownOpen;
   const showTopCollapsibleMap = viewMode === 'cards' || viewMode === 'list';
@@ -949,7 +955,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     savedOnly ||
     advancedFilterCount > 0;
 
-  const handleResetFilters = () => {
+  const handleResetFilters = useCallback(() => {
     setSearch('');
     setAreaInput('');
     setSearchAreaFocus(null);
@@ -963,7 +969,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     setTodayOnly(false);
     setSavedOnly(false);
     setMaxRadiusKm(0);
-  };
+    setVisibleJobLimit(24);
+  }, []);
 
   const isPresetNearbyVerified = verifiedOnly && maxRadiusKm === 8 && sortBy === 'nearest';
   const isPresetHighPay = sortBy === 'highest_pay';
@@ -1033,8 +1040,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
   );
 
   const localAreaSuggestions = useMemo(
-    () => extractLocalAreaSuggestions(areaInput, openJobs, 6),
-    [areaInput, openJobs]
+    () => extractLocalAreaSuggestions(debouncedAreaInput, openJobs, 6),
+    [debouncedAreaInput, openJobs]
   );
 
   // All jobs in the active area/range (ignores selected Job Set so the map ALWAYS shows EVERY pin in range)
@@ -1262,7 +1269,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
     mapJobsDebounceRef.current = window.setTimeout(() => {
       mapJobsDebounceRef.current = 0;
       mapJobsRafRef.current?.(allMappedJobsArray);
-    }, 140);
+    }, 320);
     return () => {
       if (mapJobsDebounceRef.current) {
         window.clearTimeout(mapJobsDebounceRef.current);
@@ -1270,6 +1277,48 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
       }
     };
   }, [allMappedJobsArray]);
+
+  // Reset progressive list window when filters/view change so initial paint stays instant
+  useEffect(() => {
+    setVisibleJobLimit(viewMode === 'list' ? 30 : 24);
+  }, [category, deferredSearch, maxRadiusKm, savedOnly, payPeriod, verifiedOnly, escrowOnly, todayOnly, sortBy, viewMode]);
+
+  const visibleJobsWithDistance = useMemo(
+    () => jobsWithDistance.slice(0, visibleJobLimit),
+    [jobsWithDistance, visibleJobLimit]
+  );
+  const hasMoreJobsToRender = visibleJobLimit < jobsWithDistance.length;
+
+  useEffect(() => {
+    if (!hasMoreJobsToRender || typeof IntersectionObserver === 'undefined') return;
+    const node = loadMoreSentinelRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleJobLimit((prev) => prev + 24);
+        }
+      },
+      { rootMargin: '320px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMoreJobsToRender, viewMode, visibleJobLimit]);
+
+  const handleMapSelectJob = useCallback(
+    (job: Job) => {
+      setActivePinJobId(job.id);
+      onSelectJob(job);
+    },
+    [onSelectJob]
+  );
+  const handleMapPreviewJobChange = useCallback((id: string | null) => {
+    if (id) setActivePinJobId(id);
+  }, []);
+  const handleSwitchToFullMap = useCallback(() => handleChangeViewMode('map'), []);
+  const handleSwitchToCards = useCallback(() => handleChangeViewMode('cards'), []);
+  const mapOnResetFilters = hasActiveFilters ? handleResetFilters : undefined;
+  const mapHighlightCategory = category !== 'all' ? category : null;
 
   const mappedJobsArray = useMemo(() => jobsWithDistance.map((x) => x.job), [jobsWithDistance]);
 
@@ -1452,13 +1501,15 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
               <div className="relative w-13 h-13 rounded-2xl overflow-hidden clay-avatar-frame bg-indigo-50 dark:bg-slate-800 shrink-0 mt-0.5">
                 <img
                   src={
-                    job.workPhotos && job.workPhotos.length > 0
+                    job.workPhotos && job.workPhotos.length> 0
                       ? job.workPhotos[0].url
                       : job.employerVerified
                       ? ASSETS.employerAvatar
                       : ASSETS.workerAvatar
                   }
                   alt={job.workPhotos?.[0]?.caption || job.shopName || job.title}
+                  loading="lazy"
+                  decoding="async"
                   referrerPolicy="no-referrer"
                   onError={(e) => {
                     if (e.currentTarget.src !== ASSETS.employerAvatar) {
@@ -1784,13 +1835,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
               <JobsMap
                 jobs={mapJobsForClustering}
                 selectedJobId={activePinJobId}
-                onSelectJob={(job) => {
-                  setActivePinJobId(job.id);
-                  onSelectJob(job);
-                }}
-                onPreviewJobChange={(id) => {
-                  if (id) setActivePinJobId(id);
-                }}
+                onSelectJob={handleMapSelectJob}
+                onPreviewJobChange={handleMapPreviewJobChange}
                 userCoords={userCoords}
                 isDark={isDark}
                 mapId={mapId}
@@ -1807,7 +1853,7 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                 topPeekMode
                 showFloatingGps={floatingGpsVisible}
                 activeRadiusKm={maxRadiusKm}
-                highlightCategory={category !== 'all' ? category : null}
+                highlightCategory={mapHighlightCategory}
               />
             </div>
           </div>
@@ -2059,9 +2105,9 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
                     </div>
                   )}
 
-                  {hasMapsKey && mapsApiKey.trim().length > 0 && areaInput.trim().length >= 2 && (
+                  {hasMapsKey && mapsApiKey.trim().length > 0 && debouncedAreaInput.trim().length >= 2 && (
                     <GooglePlacesAreaSuggestions
-                      query={areaInput}
+                      query={debouncedAreaInput}
                       languageCode={mapsLanguage}
                       onSelectPlace={handleSelectAreaFocus}
                     />
@@ -2798,13 +2844,26 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           ) : jobsWithDistance.length === 0 ? (
             renderEmptyState()
           ) : (
-            <div
-              key={`cards-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
-              data-testid="explore-jobs-cards-grid"
-              className="job-stagger-grid grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4"
-            >
-              {jobsWithDistance.map(({ job, distanceKm }) => renderJobCard(job, distanceKm))}
-            </div>
+            <>
+              <div
+                key={`cards-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
+                data-testid="explore-jobs-cards-grid"
+                className="job-stagger-grid grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4"
+              >
+                {visibleJobsWithDistance.map(({ job, distanceKm }) => renderJobCard(job, distanceKm))}
+              </div>
+              {hasMoreJobsToRender && (
+                <div ref={loadMoreSentinelRef} className="pt-4 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleJobLimit((prev) => prev + 24)}
+                    className="btn-3d-surface min-h-[40px] px-4 py-2 rounded-2xl text-xs font-bold text-slate-700 dark:text-slate-200"
+                  >
+                    Show more jobs ({jobsWithDistance.length - visibleJobLimit} remaining)
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -2866,13 +2925,26 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           ) : jobsWithDistance.length === 0 ? (
             renderEmptyState()
           ) : (
-            <div
-              key={`list-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
-              data-testid="explore-jobs-list"
-              className="job-stagger-list space-y-2"
-            >
-              {jobsWithDistance.map(({ job, distanceKm }) => renderCompactListRow(job, distanceKm))}
-            </div>
+            <>
+              <div
+                key={`list-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
+                data-testid="explore-jobs-list"
+                className="job-stagger-list space-y-2"
+              >
+                {visibleJobsWithDistance.map(({ job, distanceKm }) => renderCompactListRow(job, distanceKm))}
+              </div>
+              {hasMoreJobsToRender && (
+                <div ref={loadMoreSentinelRef} className="pt-3 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleJobLimit((prev) => prev + 30)}
+                    className="btn-3d-surface min-h-[38px] px-4 py-1.5 rounded-2xl text-xs font-bold text-slate-700 dark:text-slate-200"
+                  >
+                    Show more rows ({jobsWithDistance.length - visibleJobLimit} remaining)
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -2887,13 +2959,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             <JobsMap
               jobs={mapJobsForClustering}
               selectedJobId={activePinJobId}
-              onSelectJob={(job) => {
-                setActivePinJobId(job.id);
-                onSelectJob(job);
-              }}
-              onPreviewJobChange={(id) => {
-                if (id) setActivePinJobId(id);
-              }}
+              onSelectJob={handleMapSelectJob}
+              onPreviewJobChange={handleMapPreviewJobChange}
               userCoords={userCoords}
               isDark={isDark}
               mapId={mapId}
@@ -2903,15 +2970,15 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
               isAdmin={isAdmin}
               locating={locatingGps}
               onRequestLocation={onRequestLocation}
-              onSwitchToFullMap={() => handleChangeViewMode('map')}
+              onSwitchToFullMap={handleSwitchToFullMap}
               switchLabel="Full Map"
-              onResetFilters={hasActiveFilters ? handleResetFilters : undefined}
+              onResetFilters={mapOnResetFilters}
               focusJobTick={focusJobTick}
               searchAreaFocus={searchAreaFocus}
               areaFocusTick={areaFocusTick}
               onClearSearchArea={handleClearSearchArea}
               activeRadiusKm={maxRadiusKm}
-              highlightCategory={category !== 'all' ? category : null}
+              highlightCategory={mapHighlightCategory}
             />
           </div>
 
@@ -2922,13 +2989,26 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             ) : jobsWithDistance.length === 0 ? (
               renderEmptyState()
             ) : (
-              <div
-                key={`split-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
-                data-testid="explore-jobs-split-list"
-                className="job-stagger-list space-y-3"
-              >
-                {jobsWithDistance.map(({ job, distanceKm }) => renderJobCard(job, distanceKm))}
-              </div>
+              <>
+                <div
+                  key={`split-jobs-${category}-${savedOnly ? 'saved' : 'all'}`}
+                  data-testid="explore-jobs-split-list"
+                  className="job-stagger-list space-y-3"
+                >
+                  {visibleJobsWithDistance.map(({ job, distanceKm }) => renderJobCard(job, distanceKm))}
+                </div>
+                {hasMoreJobsToRender && (
+                  <div ref={loadMoreSentinelRef} className="pt-3 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleJobLimit((prev) => prev + 24)}
+                      className="btn-3d-surface min-h-[38px] px-4 py-1.5 rounded-2xl text-xs font-bold text-slate-700 dark:text-slate-200"
+                    >
+                      Show more jobs ({jobsWithDistance.length - visibleJobLimit} remaining)
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2942,13 +3022,8 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
           <JobsMap
             jobs={mapJobsForClustering}
             selectedJobId={activePinJobId}
-            onSelectJob={(job) => {
-              setActivePinJobId(job.id);
-              onSelectJob(job);
-            }}
-            onPreviewJobChange={(id) => {
-              if (id) setActivePinJobId(id);
-            }}
+            onSelectJob={handleMapSelectJob}
+            onPreviewJobChange={handleMapPreviewJobChange}
             userCoords={userCoords}
             isDark={isDark}
             mapId={mapId}
@@ -2958,14 +3033,14 @@ export const ExploreJobsView: React.FC<ExploreJobsViewProps> = ({
             isAdmin={isAdmin}
             locating={locatingGps}
             onRequestLocation={onRequestLocation}
-            onShowList={() => handleChangeViewMode('cards')}
-            onResetFilters={hasActiveFilters ? handleResetFilters : undefined}
+            onShowList={handleSwitchToCards}
+            onResetFilters={mapOnResetFilters}
             focusJobTick={focusJobTick}
             searchAreaFocus={searchAreaFocus}
             areaFocusTick={areaFocusTick}
             onClearSearchArea={handleClearSearchArea}
             activeRadiusKm={maxRadiusKm}
-            highlightCategory={category !== 'all' ? category : null}
+            highlightCategory={mapHighlightCategory}
           />
         </div>
       )}

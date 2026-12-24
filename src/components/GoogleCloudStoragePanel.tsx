@@ -1324,11 +1324,12 @@ export const GoogleCloudStoragePanel: React.FC<GoogleCloudStoragePanelProps> = (
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
                         {isImage && !isPrivate ? (
-                          <img
+                          <img loading="lazy" decoding="async"
                             src={file.thumbnailLink || getDriveImageSrc(file.id)}
                             alt={file.name}
                             referrerPolicy="no-referrer"
                             className="w-11 h-11 rounded-xl object-cover bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0"
+                           
                           />
                         ) : (
                           <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">

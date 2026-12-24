@@ -42,7 +42,6 @@ import {
   CATEGORY_PIN_STYLES,
   resolveCategoryPinVisual,
   resolveDefaultMapCamera,
-  spreadOverlappingPinCoords,
 } from '../utils/mapPinStyles';
 import { CoMap } from './CoMap';
 import { radiusKmToZoom, type SearchAreaFocus } from '../utils/areaSearchAndStep';
@@ -218,20 +217,17 @@ const ViewportBoundsTracker: React.FC<{
       timer = window.setTimeout(() => {
         timer = 0;
         rafEmit();
-      }, 140);
+      }, 320);
     };
 
     emitSnapshot();
+    // Only recalculate viewport culling after pan/zoom settles (never mid-frame)
     const idleListener = map.addListener('idle', schedule);
-    const zoomListener = map.addListener('zoom_changed', schedule);
-    const boundsListener = map.addListener('bounds_changed', schedule);
 
     return () => {
       if (timer) window.clearTimeout(timer);
       rafEmit.cancel();
       idleListener?.remove?.();
-      zoomListener?.remove?.();
-      boundsListener?.remove?.();
     };
   }, [map, onViewportChange]);
 
@@ -517,8 +513,6 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
     [jobs]
   );
 
-  const pinPoints = useMemo(() => spreadOverlappingPinCoords(mappedJobs), [mappedJobs]);
-
   const alwaysIncludeIds = useMemo(() => {
     const ids = new Set<string>();
     if (previewJobId) ids.add(previewJobId);
@@ -531,9 +525,9 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
       clusterMarkersForViewport(mappedJobs, {
         zoom: viewportSnapshot.zoom,
         bounds: viewportSnapshot.bounds,
-        cellSizePx: 64,
+        cellSizePx: 68,
         maxClusterZoom: 15,
-        boundsPadRatio: 0.25,
+        boundsPadRatio: 0.15,
         alwaysIncludeIds,
       }),
     [mappedJobs, viewportSnapshot.zoom, viewportSnapshot.bounds, alwaysIncludeIds]
@@ -616,14 +610,18 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
   const previewIndex = previewJobId ? mappedJobs.findIndex((j) => j.id === previewJobId) : -1;
   const previewJob = previewIndex >= 0 ? mappedJobs[previewIndex] : null;
   const previewPoint = previewJob
-    ? pinPoints.find((p) => p.item.id === previewJob.id)
+    ? clusteredResult.singles.find((p) => p.item.id === previewJob.id)
     : undefined;
-  const panTarget = previewJob
-    ? {
-        lat: previewPoint ? previewPoint.displayLat : previewJob.lat,
-        lng: previewPoint ? previewPoint.displayLng : previewJob.lng,
-      }
-    : null;
+  const panTarget = useMemo(
+    () =>
+      previewJob
+        ? {
+            lat: previewPoint ? previewPoint.displayLat : previewJob.lat,
+            lng: previewPoint ? previewPoint.displayLng : previewJob.lng,
+          }
+        : null,
+    [previewJob, previewPoint]
+  );
 
   const previewWage = previewJob ? formatJobWage(previewJob) : null;
   const anchorForDistance = searchAreaFocus
@@ -634,23 +632,26 @@ const JobsMapInner: React.FC<JobsMapProps> = ({
       ? haversineKm(anchorForDistance, { lat: previewJob.lat, lng: previewJob.lng })
       : null;
 
-  const handleNearMeClick = () => {
+  const handleNearMeClick = useCallback(() => {
     setNearMeTick((n) => n + 1);
     onRequestLocation?.();
-  };
+  }, [onRequestLocation]);
 
-  const handleStepJob = (direction: -1 | 1) => {
-    if (mappedJobs.length === 0) return;
-    const nextIdx =
-      previewIndex < 0
-        ? direction === 1
-          ? 0
-          : mappedJobs.length - 1
-        : (previewIndex + direction + mappedJobs.length) % mappedJobs.length;
-    const target = mappedJobs[nextIdx];
-    updatePreviewJobId(target.id);
-    setPanTick((n) => n + 1);
-  };
+  const handleStepJob = useCallback(
+    (direction: -1 | 1) => {
+      if (mappedJobs.length === 0) return;
+      const nextIdx =
+        previewIndex < 0
+          ? direction === 1
+            ? 0
+            : mappedJobs.length - 1
+          : (previewIndex + direction + mappedJobs.length) % mappedJobs.length;
+      const target = mappedJobs[nextIdx];
+      updatePreviewJobId(target.id);
+      setPanTick((n) => n + 1);
+    },
+    [mappedJobs, previewIndex, updatePreviewJobId]
+  );
 
   return (
     <div

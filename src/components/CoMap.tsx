@@ -177,7 +177,8 @@ function createWageMarkerIcon(params: {
     ? 'translate(-50%, -100%) scale(1.06)'
     : 'translate(-50%, -100%) scale(1)';
   el.style.opacity = params.isDimmed ? '0.68' : '1';
-  el.style.transition = 'transform 140ms ease, opacity 140ms ease';
+  // Avoid continuous CSS transition churn across dozens of markers during zoom/pan
+  el.style.willChange = params.isSelected ? 'transform' : 'auto';
 
   const card = document.createElement('div');
   card.style.display = 'inline-flex';
@@ -386,7 +387,7 @@ function createSearchAreaIcon(label: string) {
   });
 }
 
-export const CoMap: React.FC<CoMapProps> = ({
+const CoMapInner: React.FC<CoMapProps> = ({
   jobs,
   selectedJobId,
   onSelectJob,
@@ -453,9 +454,9 @@ export const CoMap: React.FC<CoMapProps> = ({
       clusterMarkersForViewport(mappedJobs, {
         zoom: viewportSnapshot.zoom,
         bounds: viewportSnapshot.bounds,
-        cellSizePx: 64,
+        cellSizePx: 68,
         maxClusterZoom: 15,
-        boundsPadRatio: 0.25,
+        boundsPadRatio: 0.15,
         alwaysIncludeIds,
       }),
     [mappedJobs, viewportSnapshot.zoom, viewportSnapshot.bounds, alwaysIncludeIds]
@@ -521,6 +522,8 @@ export const CoMap: React.FC<CoMapProps> = ({
   );
 
   const previewJob = previewIndex >= 0 ? mappedJobs[previewIndex] : null;
+  const hasPreviewJobRef = useRef(false);
+  hasPreviewJobRef.current = Boolean(previewJob);
 
   const fitAllPins = useCallback(
     (animate = false) => {
@@ -531,21 +534,21 @@ export const CoMap: React.FC<CoMapProps> = ({
       const points: [number, number][] = mappedJobs.map((j) => [j.lat, j.lng]);
       if (searchAreaFocus && points.length === 0) {
         const r = searchAreaFocus.radiusKm || activeRadiusKm || 5;
-        map.setView([searchAreaFocus.lat, searchAreaFocus.lng], radiusKmToZoom(r), { animate: false });
+        map.setView([searchAreaFocus.lat, searchAreaFocus.lng], radiusKmToZoom(r), { animate });
         return;
       }
       if (userCoords && points.length === 0) {
-        map.setView([userCoords.lat, userCoords.lng], 13, { animate: false });
+        map.setView([userCoords.lat, userCoords.lng], 13, { animate });
         return;
       }
 
       if (points.length === 0) {
-        map.setView([DEFAULT_CENTER.lat, DEFAULT_CENTER.lng], 12, { animate: false });
+        map.setView([DEFAULT_CENTER.lat, DEFAULT_CENTER.lng], 12, { animate });
         return;
       }
 
       if (points.length === 1 && !searchAreaFocus) {
-        map.setView(points[0], 14, { animate: false });
+        map.setView(points[0], 14, { animate });
         return;
       }
 
@@ -563,12 +566,12 @@ export const CoMap: React.FC<CoMapProps> = ({
       }
       map.fitBounds(bounds, {
         paddingTopLeft: [42, 42],
-        paddingBottomRight: [42, previewJob ? 180 : 60],
+        paddingBottomRight: [42, hasPreviewJobRef.current ? 180 : 60],
         maxZoom: 15,
-        animate: Boolean(animate && false),
+        animate,
       });
     },
-    [mappedJobs, userCoords, searchAreaFocus, previewJob, isMapAlive]
+    [mappedJobs, userCoords, searchAreaFocus, activeRadiusKm, isMapAlive]
   );
 
   // Initialize Leaflet instance once
@@ -595,10 +598,11 @@ export const CoMap: React.FC<CoMapProps> = ({
     const map = L.map(containerRef.current, {
       center: [initialPlan.center.lat, initialPlan.center.lng],
       zoom: initialPlan.zoom,
+      preferCanvas: true,
       zoomControl: false,
-      zoomAnimation: false,
-      fadeAnimation: false,
-      markerZoomAnimation: false,
+      zoomAnimation: true,
+      fadeAnimation: true,
+      markerZoomAnimation: true,
       attributionControl: true,
     });
 
@@ -641,7 +645,7 @@ export const CoMap: React.FC<CoMapProps> = ({
       vpTimer = window.setTimeout(() => {
         vpTimer = 0;
         rafSyncViewport();
-      }, 120);
+      }, 320);
     };
     syncViewport();
     map.on('moveend zoomend', scheduleViewportUpdate);
@@ -1021,33 +1025,36 @@ export const CoMap: React.FC<CoMapProps> = ({
     }
   }, [userCoords, isMapAlive]);
 
-  const handleNearMeClick = () => {
+  const handleNearMeClick = useCallback(() => {
     pendingNearMeRef.current = true;
     onRequestLocation?.();
     if (userCoords && isMapAlive(mapRef.current)) {
       pendingNearMeRef.current = false;
       mapRef.current.stop();
-      mapRef.current.setView([userCoords.lat, userCoords.lng], 14, { animate: false });
+      mapRef.current.setView([userCoords.lat, userCoords.lng], 14, { animate: true });
     }
-  };
+  }, [onRequestLocation, userCoords, isMapAlive]);
 
-  const handleStepJob = (direction: -1 | 1) => {
-    if (mappedJobs.length === 0) return;
-    const nextIdx =
-      previewIndex < 0
-        ? direction === 1
-          ? 0
-          : mappedJobs.length - 1
-        : (previewIndex + direction + mappedJobs.length) % mappedJobs.length;
-    const target = mappedJobs[nextIdx];
-    updatePreviewJobId(target.id);
-    if (isMapAlive(mapRef.current)) {
-      mapRef.current.stop();
-      mapRef.current.setView([target.lat, target.lng], Math.max(mapRef.current.getZoom(), 14), {
-        animate: false,
-      });
-    }
-  };
+  const handleStepJob = useCallback(
+    (direction: -1 | 1) => {
+      if (mappedJobs.length === 0) return;
+      const nextIdx =
+        previewIndex < 0
+          ? direction === 1
+            ? 0
+            : mappedJobs.length - 1
+          : (previewIndex + direction + mappedJobs.length) % mappedJobs.length;
+      const target = mappedJobs[nextIdx];
+      updatePreviewJobId(target.id);
+      if (isMapAlive(mapRef.current)) {
+        mapRef.current.stop();
+        mapRef.current.setView([target.lat, target.lng], Math.max(mapRef.current.getZoom(), 14), {
+          animate: true,
+        });
+      }
+    },
+    [mappedJobs, previewIndex, updatePreviewJobId, isMapAlive]
+  );
 
   const previewWage = previewJob ? formatJobWage(previewJob) : null;
   const anchorForDistance = searchAreaFocus
@@ -1242,7 +1249,7 @@ export const CoMap: React.FC<CoMapProps> = ({
               type="button"
               onClick={() => {
                 if (isMapAlive(mapRef.current)) {
-                  mapRef.current.zoomIn(1, { animate: false });
+                  mapRef.current.zoomIn(1, { animate: true });
                 }
               }}
               aria-label="Zoom in"
@@ -1255,7 +1262,7 @@ export const CoMap: React.FC<CoMapProps> = ({
               type="button"
               onClick={() => {
                 if (isMapAlive(mapRef.current)) {
-                  mapRef.current.zoomOut(1, { animate: false });
+                  mapRef.current.zoomOut(1, { animate: true });
                 }
               }}
               aria-label="Zoom out"
@@ -1451,3 +1458,5 @@ export const CoMap: React.FC<CoMapProps> = ({
     </div>
   );
 };
+
+export const CoMap = React.memo(CoMapInner);

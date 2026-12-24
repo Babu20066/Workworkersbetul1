@@ -20,6 +20,7 @@ import {
   type LocationFieldCustomFlags,
   type ReverseGeocodeFields,
 } from '../utils/jobFormAssist';
+import { useDebouncedCallback } from '../hooks/useDebouncedValue';
 
 interface LocationPickerProps {
   coords: Coordinates;
@@ -309,7 +310,7 @@ const LeafletLocationCanvas: React.FC<{
   coords: Coordinates;
   isDark: boolean;
   onMovePin: (lat: number, lng: number) => void;
-}> = ({ coords, isDark, onMovePin }) => {
+}> = React.memo(({ coords, isDark, onMovePin }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markerRef = useRef<L.Marker | null>(null);
@@ -323,10 +324,11 @@ const LeafletLocationCanvas: React.FC<{
     const map = L.map(containerRef.current, {
       center: [coords.lat, coords.lng],
       zoom: 14,
+      preferCanvas: true,
       zoomControl: true,
-      zoomAnimation: false,
-      fadeAnimation: false,
-      markerZoomAnimation: false,
+      zoomAnimation: true,
+      fadeAnimation: true,
+      markerZoomAnimation: true,
       attributionControl: true,
     });
 
@@ -437,9 +439,9 @@ const LeafletLocationCanvas: React.FC<{
       aria-label="Interactive worksite pin map"
     />
   );
-};
+});
 
-export const LocationPicker: React.FC<LocationPickerProps> = ({
+const LocationPickerInner: React.FC<LocationPickerProps> = ({
   coords,
   address,
   city,
@@ -463,6 +465,34 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({
   const [zoomTick, setZoomTick] = useState(0);
   const [gpsStatusMsg, setGpsStatusMsg] = useState<string | null>(null);
   const [pendingPinnedGeo, setPendingPinnedGeo] = useState<ReverseGeocodeFields | null>(null);
+  // Local isolated draft state prevents re-rendering parent PostJobModal on every keystroke
+  const [draftAddress, setDraftAddress] = useState(address);
+  const [draftCity, setDraftCity] = useState(city);
+  const [draftLandmark, setDraftLandmark] = useState(landmark);
+
+  useEffect(() => {
+    setDraftAddress(address);
+  }, [address]);
+  useEffect(() => {
+    setDraftCity(city);
+  }, [city]);
+  useEffect(() => {
+    setDraftLandmark(landmark);
+  }, [landmark]);
+
+  const flushTextToParent = useDebouncedCallback(
+    (next: { address: string; city: string; landmark: string }) => {
+      const cur = latestPropsRef.current;
+      cur.onChange({
+        lat: cur.coords.lat,
+        lng: cur.coords.lng,
+        address: next.address,
+        city: next.city,
+        landmark: next.landmark,
+      });
+    },
+    300
+  );
 
   const resolvedKey = mapsApiKey.trim();
   const mapsLang = languageCode === 'hinglish' ? 'en' : languageCode || 'en';
@@ -580,6 +610,7 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({
 
   const handleMovePin = useCallback(
     (lat: number, lng: number) => {
+      flushTextToParent.cancel();
       const cur = latestPropsRef.current;
       const nextAddress =
         customizedRef.current.address && !isPlaceholderAddress(cur.address)
@@ -627,6 +658,7 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({
 
   const applyPendingPinnedAddress = () => {
     if (!pendingPinnedGeo) return;
+    flushTextToParent.cancel();
     const cur = latestPropsRef.current;
     customizedRef.current = { address: false, city: false, landmark: false };
     cur.onChange({
@@ -837,18 +869,14 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({
             required
             maxLength={240}
             data-testid="location-picker-address"
-            value={address}
+            value={draftAddress}
             onChange={(e) => {
               const nextVal = e.target.value;
+              setDraftAddress(nextVal);
               customizedRef.current.address = !isPlaceholderAddress(nextVal);
-              onChange({
-                lat: coords.lat,
-                lng: coords.lng,
-                address: nextVal,
-                city,
-                landmark,
-              });
+              flushTextToParent({ address: nextVal, city: draftCity, landmark: draftLandmark });
             }}
+            onBlur={() => flushTextToParent.flush()}
             placeholder="Shop 12, Main Market Road, Block C"
             className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
           />
@@ -862,18 +890,14 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({
             required
             maxLength={80}
             data-testid="location-picker-city"
-            value={city}
+            value={draftCity}
             onChange={(e) => {
               const nextCity = e.target.value;
+              setDraftCity(nextCity);
               customizedRef.current.city = nextCity.trim().length > 0;
-              onChange({
-                lat: coords.lat,
-                lng: coords.lng,
-                address,
-                city: nextCity,
-                landmark,
-              });
+              flushTextToParent({ address: draftAddress, city: nextCity, landmark: draftLandmark });
             }}
+            onBlur={() => flushTextToParent.flush()}
             placeholder="Betul, Madhya Pradesh"
             className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
           />
@@ -888,18 +912,14 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({
           type="text"
           maxLength={140}
           data-testid="location-picker-landmark"
-          value={landmark}
+          value={draftLandmark}
           onChange={(e) => {
             const nextLandmark = e.target.value;
+            setDraftLandmark(nextLandmark);
             customizedRef.current.landmark = nextLandmark.trim().length > 0;
-            onChange({
-              lat: coords.lat,
-              lng: coords.lng,
-              address,
-              city,
-              landmark: nextLandmark,
-            });
+            flushTextToParent({ address: draftAddress, city: draftCity, landmark: nextLandmark });
           }}
+          onBlur={() => flushTextToParent.flush()}
           placeholder="Opposite Bus Stand Gate 2, Ground Floor corner shop"
           className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
         />
@@ -907,3 +927,5 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({
     </div>
   );
 };
+
+export const LocationPicker = React.memo(LocationPickerInner);
